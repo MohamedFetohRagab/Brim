@@ -164,13 +164,13 @@ impl Default for Config {
     }
 }
 
-/// Settings live in %APPDATA%\TinyNotch so the installed app works
+/// Settings live in %APPDATA%\Brim so the installed app works
 /// from any install folder and uninstall can clean up. Falls back to
 /// next-to-exe (portable use) when APPDATA is unavailable.
 pub fn config_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("TinyNotch");
+            return PathBuf::from(appdata).join("Brim");
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -182,7 +182,7 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
-    config_dir().join("tiny-notch.json")
+    config_dir().join("brim.json")
 }
 
 /// Pen overlay state remembered across opens AND app restarts
@@ -309,39 +309,92 @@ pub fn idle_gif_path(cfg: &Config) -> Option<PathBuf> {
     }
 }
 
-/// Pre-rename (v18 and older, "Tony Notch") settings locations,
-/// read once on first Brim run so no settings are lost.
+/// Pre-rename settings locations ("Tiny Notch", and before
+/// that "Tony Notch"), read once on first Brim run so no
+/// settings are lost.
 fn legacy_config_paths() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
-            v.push(
-                PathBuf::from(&appdata)
-                    .join("TonyNotch")
-                    .join("tony-notch.json"),
-            );
+            let base = PathBuf::from(&appdata);
+            v.push(base.join("TinyNotch").join("tiny-notch.json"));
+            v.push(base.join("TonyNotch").join("tony-notch.json"));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            v.push(dir.join("tony-notch.json"));
             v.push(dir.join("tiny-notch.json"));
+            v.push(dir.join("tony-notch.json"));
         }
     }
     v
 }
 
+/// Copy the whole pre-rename data folder (%APPDATA%\TinyNotch,
+/// or TonyNotch) into %APPDATA%\Brim on first run — notes,
+/// clipboard history/pins, pen state, shelf files, idle GIF —
+/// so renaming the folder loses nothing. Only files that do
+/// not already exist in the Brim folder are copied; the old
+/// folder is left untouched. The old config file itself is
+/// copied as brim.json when there is no brim.json yet.
+fn migrate_legacy_data_dir() {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return;
+    };
+    if appdata.is_empty() {
+        return;
+    }
+    let base = PathBuf::from(&appdata);
+    let dest = base.join("Brim");
+    for legacy_name in ["TinyNotch", "TonyNotch"] {
+        let src = base.join(legacy_name);
+        if !src.is_dir() {
+            continue;
+        }
+        copy_missing(&src, &dest);
+        // The config file was renamed too.
+        for old_cfg in ["tiny-notch.json", "tony-notch.json"] {
+            let old = src.join(old_cfg);
+            let new = dest.join("brim.json");
+            if old.is_file() && !new.exists() {
+                let _ = std::fs::create_dir_all(&dest);
+                let _ = std::fs::copy(&old, &new);
+            }
+        }
+    }
+}
+
+fn copy_missing(src: &std::path::Path, dest: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dest);
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if to.exists() {
+            continue;
+        }
+        if from.is_dir() {
+            copy_missing(&from, &to);
+        } else if from.is_file() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+}
+
 impl Config {
     pub fn load() -> Self {
+        migrate_legacy_data_dir();
         // Corrupt-config preservation (audit R-1): if the file
         // exists but does not parse, move it aside as
-        // tiny-notch.json.bad instead of silently defaulting
+        // brim.json.bad instead of silently defaulting
         // over it — the user's settings stay recoverable and
         // the failure is visible in the log.
         if let Ok(raw) = std::fs::read_to_string(config_path()) {
             if serde_json::from_str::<Self>(&raw).is_err() {
                 let bad = config_path().with_extension("json.bad");
-                crate::log::warn("config file did not parse; preserved as tiny-notch.json.bad");
+                crate::log::warn("config file did not parse; preserved as brim.json.bad");
                 let _ = std::fs::rename(config_path(), &bad);
             }
         }
@@ -349,7 +402,7 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .or_else(|| {
-                // Migrate pre-rename Tony Notch settings (and the
+                // Migrate pre-rename Tiny/Tony Notch settings (and the
                 // old next-to-exe file) so nothing is lost.
                 for legacy in legacy_config_paths() {
                     if legacy == config_path() {
@@ -412,7 +465,7 @@ impl Config {
     /// Atomic save (audit R-1): serialize, write to a temp
     /// file in the same directory, flush, then rename over the
     /// real file. A crash/shutdown mid-write can no longer
-    /// truncate tiny-notch.json and wipe every setting; the
+    /// truncate brim.json and wipe every setting; the
     /// last valid config stays until the new one is complete.
     /// Failures are logged, never silently discarded.
     pub fn save(&self) {

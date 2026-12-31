@@ -179,7 +179,7 @@ mod imp {
             return false;
         };
         let hinstance: HINSTANCE = hmodule.into();
-        let class_name = w!("TinyNotchPen");
+        let class_name = w!("BrimPen");
         let cursor = LoadCursorW(None, IDC_CROSS).unwrap_or_default();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -271,7 +271,7 @@ mod imp {
         let hwnd = match CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
-            w!("Tiny Pen"),
+            w!("Brim Pen"),
             WS_POPUP,
             0,
             0,

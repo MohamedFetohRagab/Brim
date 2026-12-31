@@ -46,7 +46,7 @@ pub fn play_alarm_chime() {
 pub fn already_running() -> bool {
     use windows::Win32::System::Threading::CreateMutexW;
     unsafe {
-        match CreateMutexW(None, false, w!("Local\\TinyNotchSingleInstance")) {
+        match CreateMutexW(None, false, w!("Local\\BrimSingleInstance")) {
             Ok(_h) => GetLastError() == ERROR_ALREADY_EXISTS,
             Err(_) => false,
         }

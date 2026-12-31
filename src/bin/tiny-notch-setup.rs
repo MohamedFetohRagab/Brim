@@ -1,5 +1,5 @@
 //! Brim setup: a small self-contained installer/uninstaller.
-//! Installs to %LOCALAPPDATA%\Programs\TinyNotch (no admin needed),
+//! Installs to %LOCALAPPDATA%\Programs\Brim (no admin needed),
 //! creates a Start Menu shortcut, registers an entry in Windows
 //! Settings > Apps so it uninstalls like a real program, and can
 //! enable start-with-Windows. The same binary copied as
@@ -10,12 +10,12 @@
 use eframe::egui;
 use std::path::PathBuf;
 
-const APP_EXE: &[u8] = include_bytes!(env!("TINY_NOTCH_EXE"));
+const APP_EXE: &[u8] = include_bytes!(env!("BRIM_EXE"));
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn install_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("Programs").join("TinyNotch")
+    PathBuf::from(base).join("Programs").join("Brim")
 }
 fn shortcut_path() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
@@ -24,42 +24,62 @@ fn shortcut_path() -> PathBuf {
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
-        .join("Tiny Notch.lnk")
+        .join("Brim.lnk")
 }
 fn config_dir() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("TinyNotch")
+    PathBuf::from(base).join("Brim")
 }
-// Pre-rename (Tony Notch, <= v18) locations, cleaned/migrated
-// on install so the old copy does not linger or auto-start.
-fn old_install_dir() -> PathBuf {
+// Pre-rename ("Tiny Notch", before that "Tony Notch")
+// locations, cleaned on install/uninstall so an old copy does
+// not linger, auto-start, or keep its own uninstall entry.
+// Settings themselves are migrated by the app itself
+// (%APPDATA%\TinyNotch -> %APPDATA%\Brim) on first run.
+fn legacy_install_dirs() -> Vec<PathBuf> {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("Programs").join("TonyNotch")
+    ["TinyNotch", "TonyNotch"]
+        .iter()
+        .map(|n| PathBuf::from(&base).join("Programs").join(n))
+        .collect()
 }
-fn old_shortcut_path() -> PathBuf {
+fn legacy_shortcut_paths() -> Vec<PathBuf> {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Tony Notch.lnk")
+    ["Tiny Notch.lnk", "Tony Notch.lnk"]
+        .iter()
+        .map(|n| {
+            PathBuf::from(&base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join(n)
+        })
+        .collect()
 }
-fn old_config_dir() -> PathBuf {
+fn legacy_config_dirs() -> Vec<PathBuf> {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("TonyNotch")
+    ["TinyNotch", "TonyNotch"]
+        .iter()
+        .map(|n| PathBuf::from(&base).join(n))
+        .collect()
 }
 fn cleanup_old_install() {
-    let _ = std::fs::remove_file(old_shortcut_path());
-    let _ = std::fs::remove_dir_all(old_install_dir());
+    for path in legacy_shortcut_paths() {
+        let _ = std::fs::remove_file(path);
+    }
+    for dir in legacy_install_dirs() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[cfg(windows)]
     unsafe {
         use windows::core::w;
         use windows::Win32::System::Registry::*;
-        let _ = RegDeleteTreeW(
-            HKEY_CURRENT_USER,
+        for sub in [
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TinyNotch"),
             w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TonyNotch"),
-        );
+        ] {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub);
+        }
         let mut key = HKEY::default();
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -70,6 +90,7 @@ fn cleanup_old_install() {
         )
         .is_ok()
         {
+            let _ = RegDeleteValueW(key, w!("TinyNotch"));
             let _ = RegDeleteValueW(key, w!("TonyNotch"));
             let _ = RegCloseKey(key);
         }
@@ -390,7 +411,7 @@ impl eframe::App for SetupApp {
                             if let Some(err) = &self.error {
                                 heading(ui, "Something went wrong");
                                 body(ui, err);
-                                body(ui, "Nothing was half-installed on purpose: try again, and if it keeps failing, run the portable tiny-notch.exe instead — it needs no installation.");
+                                body(ui, "Nothing was half-installed on purpose: try again, and if it keeps failing, run the portable brim.exe instead — it needs no installation.");
                             } else if self.uninstall_mode {
                                 heading(ui, "Brim removed");
                                 body(ui, &self.status.clone());
@@ -473,7 +494,7 @@ fn install_with_progress(
     report(0.22, "Closing any running copy…");
     kill_running();
     report(0.42, "Copying Brim…");
-    let exe = dir.join("tiny-notch.exe");
+    let exe = dir.join("brim.exe");
     std::fs::write(&exe, APP_EXE).map_err(|e| e.to_string())?;
     // Uninstaller = a copy of this setup binary.
     if let Ok(self_exe) = std::env::current_exe() {
@@ -500,12 +521,14 @@ fn uninstall() -> Result<String, String> {
     kill_running();
     let _ = std::fs::remove_file(shortcut_path());
     unregister_uninstall_entry();
-    set_run_key(false, &install_dir().join("tiny-notch.exe"));
+    set_run_key(false, &install_dir().join("brim.exe"));
     let _ = std::fs::remove_dir_all(config_dir());
-    let _ = std::fs::remove_dir_all(old_config_dir());
+    for dir in legacy_config_dirs() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     cleanup_old_install();
     let dir = install_dir();
-    let _ = std::fs::remove_file(dir.join("tiny-notch.exe"));
+    let _ = std::fs::remove_file(dir.join("brim.exe"));
     // Self-delete the uninstaller + folder after we exit.
     schedule_self_delete(&dir);
     Ok("Uninstalled. Thanks for trying Brim.".into())
@@ -516,7 +539,7 @@ fn kill_running() {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        for image in ["tiny-notch.exe", "tony-notch.exe"] {
+        for image in ["brim.exe", "tiny-notch.exe", "tony-notch.exe"] {
             let _ = std::process::Command::new("taskkill")
                 .args(["/IM", image, "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -599,7 +622,7 @@ fn register_uninstall_entry(dir: &std::path::Path) -> Result<(), String> {
         use windows::core::w;
         use windows::Win32::System::Registry::*;
         let mut key = HKEY::default();
-        let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TinyNotch");
+        let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Brim");
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
             path,
@@ -625,7 +648,7 @@ fn register_uninstall_entry(dir: &std::path::Path) -> Result<(), String> {
         reg_set_string(
             key,
             "DisplayIcon",
-            &format!("{},0", dir.join("tiny-notch.exe").to_string_lossy()),
+            &format!("{},0", dir.join("brim.exe").to_string_lossy()),
         );
         let size_kb = (APP_EXE.len() / 1024) as u32;
         let _ = RegSetValueExW(
@@ -659,7 +682,7 @@ fn unregister_uninstall_entry() {
         use windows::Win32::System::Registry::*;
         let _ = RegDeleteTreeW(
             HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TinyNotch"),
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Brim"),
         );
     }
 }
@@ -680,10 +703,11 @@ fn set_run_key(enable: bool, exe: &std::path::Path) {
         .is_ok()
         {
             let _ = RegDeleteValueW(key, w!("TonyNotch"));
+            let _ = RegDeleteValueW(key, w!("TinyNotch"));
             if enable {
-                reg_set_string(key, "TinyNotch", &format!("\"{}\"", exe.display()));
+                reg_set_string(key, "Brim", &format!("\"{}\"", exe.display()));
             } else {
-                let _ = RegDeleteValueW(key, w!("TinyNotch"));
+                let _ = RegDeleteValueW(key, w!("Brim"));
             }
             let _ = RegCloseKey(key);
         }

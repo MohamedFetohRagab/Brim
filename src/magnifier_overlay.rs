@@ -196,7 +196,7 @@ mod imp {
             return false;
         };
         let hinstance: HINSTANCE = hmodule.into();
-        let class_name = w!("TinyNotchMagnifierHost");
+        let class_name = w!("BrimMagnifierHost");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(host_wndproc),
             hInstance: hinstance,

@@ -11,6 +11,7 @@
 preview-*.png
 
 # Personal / runtime config
+brim.json
 tiny-notch.json
 tony-notch.json
 idle.gif

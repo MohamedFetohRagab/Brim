@@ -1,10 +1,19 @@
 [package]
-name = "tiny-notch"
+name = "brim"
 version = "1.0.0"
 edition = "2021"
+autobins = false
 description = "A customizable Windows notch: music, notifications, devices, pen, shelf, shortcuts, timer and more, in one small pill at the top of the screen."
 license = "MIT"
 authors = ["Mohamed Fetoh Ragab"]
+
+[[bin]]
+name = "brim"
+path = "src/main.rs"
+
+[[bin]]
+name = "brim-setup"
+path = "src/bin/tiny-notch-setup.rs"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }

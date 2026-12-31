@@ -1,7 +1,14 @@
 # Changelog
 
-All notable changes to Tiny Notch. Versions were built and tested
+All notable changes to Brim. Versions were built and tested
 iteratively on a real Windows machine.
+
+## Unreleased
+
+- Renamed everything to Brim: `brim.exe`, `brim-setup.exe`,
+  `brim-windows.zip`, installs to `%LOCALAPPDATA%\Programs\Brim`,
+  settings in `%APPDATA%\Brim\brim.json` (migrated automatically
+  from the old TinyNotch folder on first run).
 
 ## 1.0.0
 

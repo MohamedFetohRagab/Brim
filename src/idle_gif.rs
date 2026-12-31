@@ -223,8 +223,8 @@ mod tests {
         assert!(!is_plain_file_name(""));
         assert!(!is_plain_file_name("."));
         assert!(!is_plain_file_name(".."));
-        assert!(!is_plain_file_name("../tiny-notch.json"));
-        assert!(!is_plain_file_name("..\\tiny-notch.json"));
+        assert!(!is_plain_file_name("../brim.json"));
+        assert!(!is_plain_file_name("..\\brim.json"));
         assert!(!is_plain_file_name("sub/idle.gif"));
         assert!(!is_plain_file_name("/etc/passwd"));
         assert!(!is_plain_file_name("C:\\idle.gif"));

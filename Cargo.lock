@@ -126,6 +126,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "brim"
+version = "1.0.0"
+dependencies = [
+ "arabic_reshaper",
+ "eframe",
+ "image",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "unicode-bidi",
+ "windows",
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1948,23 +1965,6 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
-]
-
-[[package]]
-name = "tiny-notch"
-version = "1.0.0"
-dependencies = [
- "arabic_reshaper",
- "eframe",
- "image",
- "raw-window-handle",
- "serde",
- "serde_json",
- "unicode-bidi",
- "windows",
- "windows-collections",
- "windows-core",
- "windows-future",
 ]
 
 [[package]]

@@ -382,7 +382,7 @@ unsafe fn create_listener() -> windows::Win32::Foundation::HWND {
         return HWND::default();
     };
     let hinstance: HINSTANCE = hmodule.into();
-    let class_name = w!("TinyNotchClipboardListener");
+    let class_name = w!("BrimClipboardListener");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(listener_wndproc),
         hInstance: hinstance,

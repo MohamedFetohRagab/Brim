@@ -1040,7 +1040,7 @@ impl eframe::App for NotchApp {
             self.mascot_tex = decode_texture(
                 ctx,
                 include_bytes!("../assets/mascot.png"),
-                "tiny-mascot",
+                "brim-mascot",
                 128,
             );
         }

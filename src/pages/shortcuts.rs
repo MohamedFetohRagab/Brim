@@ -10,16 +10,16 @@ use std::sync::{Arc, Mutex};
 // it under the page Ui's id — different ids, so Add app appeared
 // to do nothing at all.
 fn picker_open_id() -> egui::Id {
-    egui::Id::new("tiny-apps-picker-open")
+    egui::Id::new("brim-apps-picker-open")
 }
 fn apps_slot_id() -> egui::Id {
-    egui::Id::new("tiny-apps-list-slot")
+    egui::Id::new("brim-apps-list-slot")
 }
 fn search_id() -> egui::Id {
-    egui::Id::new("tiny-apps-search")
+    egui::Id::new("brim-apps-search")
 }
 fn icon_cache_id() -> egui::Id {
-    egui::Id::new("tiny-apps-icon-cache")
+    egui::Id::new("brim-apps-icon-cache")
 }
 type AppsSlot = Arc<Mutex<Option<Vec<(String, String)>>>>;
 type IconCache = Arc<Mutex<std::collections::HashMap<String, Option<egui::TextureHandle>>>>;

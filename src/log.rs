@@ -1,5 +1,5 @@
-//! Tiny file logger (Stage 1, audit R-2). No new dependency:
-//! appends timestamped lines to `%APPDATA%\TinyNotch\log.txt`
+//! Small file logger (Stage 1, audit R-2). No new dependency:
+//! appends timestamped lines to `%APPDATA%\Brim\log.txt`
 //! (same folder as config), capped by simple rotation to
 //! `log.old.txt` at 256 KiB so it can never grow unbounded.
 //!

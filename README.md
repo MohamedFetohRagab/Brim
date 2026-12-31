@@ -13,14 +13,11 @@
 </p>
 
 <p align="center">
-  <strong>⬇️ <a href="https://github.com/MohamedFetohRagab/Brim/releases/latest/download/tiny-notch-windows.zip">Download Brim for Windows</a></strong>
+  <strong>⬇️ <a href="https://github.com/MohamedFetohRagab/Brim/releases/latest/download/brim-windows.zip">Download Brim for Windows</a></strong>
 </p>
 
-> **Note on file names:** Brim is the product name. For upgrade and
-> settings compatibility, the current release still ships as
-> `tiny-notch-windows.zip` containing `tiny-notch-setup.exe` and
-> `tiny-notch.exe`, and installs under the existing `TinyNotch`
-> folders. Those are technical names only — the app itself is Brim.
+The download is `brim-windows.zip`, containing
+`brim-setup.exe` (installer) and `brim.exe` (portable).
 
 ## Screenshots
 
@@ -95,10 +92,9 @@ low memory use as the top priority.
 
 ## Install
 
-Download Brim above, unzip it, run **tiny-notch-setup.exe**
-(the Brim installer), and click **Install**.
+Download Brim above, unzip it, run **brim-setup.exe**, and click **Install**.
 
-- Installs to `%LOCALAPPDATA%\Programs\TinyNotch` — no admin rights
+- Installs to `%LOCALAPPDATA%\Programs\Brim` — no admin rights
 - Start Menu shortcut, and an entry in Windows Settings > Apps
 - Optional "Start with Windows"; launches after install
 - Only one copy runs at a time; right-click the tray icon for
@@ -107,7 +103,7 @@ Download Brim above, unzip it, run **tiny-notch-setup.exe**
 > The exe is not code-signed, so SmartScreen may warn on first run:
 > **More info > Run anyway**.
 
-Prefer portable? Just run **tiny-notch.exe** (Brim itself) directly,
+Prefer portable? Just run **brim.exe** directly,
 no install.
 
 ## Uninstall
@@ -125,7 +121,7 @@ shortcut, settings, and registry entries.
 - **Settings** (sliders icon) controls pages, styles, sizes,
   peek duration, auto-hide, and start-with-Windows.
 
-Settings are stored in `%APPDATA%\TinyNotch\tiny-notch.json`
+Settings are stored in `%APPDATA%\Brim\brim.json`
 (settings from earlier names are migrated automatically).
 
 ## Privacy
@@ -136,7 +132,7 @@ accounts, no analytics, and no network calls at all.
 
 ## Troubleshooting
 
-Brim keeps a small log at `%APPDATA%\TinyNotch\log.txt`
+Brim keeps a small log at `%APPDATA%\Brim\log.txt`
 (rotated to `log.old.txt` past 256 KiB). It records operational
 facts only — startup, config save/load failures, worker and
 registry errors, panics — never notification text or file paths you picked. If something misbehaves,
@@ -159,14 +155,13 @@ You need a Rust toolchain and, for the embedded exe icon,
 cargo build --release
 ```
 
-This produces `target\release\tiny-notch.exe` (the Brim binary;
-the crate/binary name is kept for compatibility). To build the
-installer with the app embedded in it, point `TINY_NOTCH_EXE` at
+This produces `target\release\brim.exe`. To build the
+installer with the app embedded in it, point `BRIM_EXE` at
 the app exe first:
 
 ```powershell
-$env:TINY_NOTCH_EXE = "$PWD\target\release\tiny-notch.exe"
-cargo build --release --bin tiny-notch-setup
+$env:BRIM_EXE = "$PWD\target\release\brim.exe"
+cargo build --release --bin brim-setup
 ```
 
 Cross-building from Linux works too, with the
@@ -174,8 +169,8 @@ Cross-building from Linux works too, with the
 
 ```bash
 cargo build --release --target x86_64-pc-windows-gnu
-TINY_NOTCH_EXE=$PWD/target/x86_64-pc-windows-gnu/release/tiny-notch.exe \
-  cargo build --release --target x86_64-pc-windows-gnu --bin tiny-notch-setup
+BRIM_EXE=$PWD/target/x86_64-pc-windows-gnu/release/brim.exe \
+  cargo build --release --target x86_64-pc-windows-gnu --bin brim-setup
 ```
 
 If `windres` is not found the build still succeeds, just without
@@ -187,7 +182,7 @@ cross-compiled from Linux with llvm-mingw (mirroring the local
 verified build), gated by `cargo fmt --check`, clippy on the
 Windows target, `cargo audit`, and a check that neither exe
 imports a non-system DLL; the result is uploaded as
-`tiny-notch-windows.zip`, and pushing a `v*` tag publishes it as
+`brim-windows.zip`, and pushing a `v*` tag publishes it as
 a GitHub Release. Unit tests cannot run on Linux (winit has no
 supported platform with this feature set), so a separate
 `windows-latest` job runs `cargo test` and clippy natively; it
@@ -212,7 +207,7 @@ Windows runner failed before.
   state/pure logic, settings, styles/design tokens.
 - `src/arabic.rs`
   (reshaping/bidi), `src/idle_gif.rs`, `src/log.rs` (file
-  logger), `src/pen_overlay.rs`, `src/bin/tiny-notch-setup.rs`
+  logger), `src/pen_overlay.rs`, `src/bin/tiny-notch-setup.rs` (built as `brim-setup`)
   (installer/uninstaller).
 
 ## Credits

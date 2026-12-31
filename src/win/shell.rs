@@ -91,13 +91,23 @@ pub fn start_with_windows_enabled() -> bool {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            w!("TinyNotch"),
+            w!("Brim"),
             RRF_RT_REG_SZ,
             None,
             None,
             None,
         )
         .is_ok()
+            || RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                w!("TinyNotch"),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                None,
+            )
+            .is_ok()
     }
 }
 
@@ -109,7 +119,7 @@ pub fn set_start_with_windows(enable: bool) {
         if RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_SET_VALUE, &mut key).is_err() {
             return;
         }
-        let name = w!("TinyNotch");
+        let name = w!("Brim");
         if enable {
             if let Ok(exe) = std::env::current_exe() {
                 let v: Vec<u16> = format!("\"{}\"", exe.display())
@@ -125,6 +135,9 @@ pub fn set_start_with_windows(enable: bool) {
         } else {
             let _ = RegDeleteValueW(key, name);
         }
+        // Drop the pre-rename autostart value either way.
+        let _ = RegDeleteValueW(key, w!("TinyNotch"));
+        let _ = RegDeleteValueW(key, w!("TonyNotch"));
         let _ = RegCloseKey(key);
     }
 }

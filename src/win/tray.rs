@@ -34,7 +34,7 @@ pub fn spawn_tray(tx: Sender<TrayCmd>) {
             return;
         };
         let hinstance: HINSTANCE = hmodule.into();
-        let class_name = w!("TinyNotchTray");
+        let class_name = w!("BrimTray");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wndproc),
             hInstance: hinstance,

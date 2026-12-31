@@ -1,27 +1,29 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=BRIM_EXE");
     println!("cargo:rerun-if-env-changed=TINY_NOTCH_EXE");
     println!("cargo:rerun-if-env-changed=TONY_NOTCH_EXE");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
-    // Accept the pre-rename env name too.
-    if std::env::var_os("TINY_NOTCH_EXE").is_none() {
-        if let Some(old) = std::env::var_os("TONY_NOTCH_EXE") {
-            println!(
-                "cargo:rustc-env=TINY_NOTCH_EXE={}",
-                PathBuf::from(old).display()
-            );
+    // BRIM_EXE is the current name; accept the pre-rename
+    // TINY_NOTCH_EXE / TONY_NOTCH_EXE too so old build scripts
+    // keep working.
+    let embedded = std::env::var_os("BRIM_EXE")
+        .or_else(|| std::env::var_os("TINY_NOTCH_EXE"))
+        .or_else(|| std::env::var_os("TONY_NOTCH_EXE"));
+    match embedded {
+        Some(exe) => {
+            println!("cargo:rustc-env=BRIM_EXE={}", PathBuf::from(exe).display());
         }
-    }
-    if std::env::var_os("TINY_NOTCH_EXE").is_none() && std::env::var_os("TONY_NOTCH_EXE").is_none()
-    {
-        // Placeholder so `cargo check` works before the app is built;
-        // the real build sets TINY_NOTCH_EXE to the release exe.
-        let placeholder =
-            Path::new(&std::env::var("OUT_DIR").unwrap()).join("tiny-notch-placeholder.bin");
-        let _ = std::fs::write(&placeholder, b"");
-        println!("cargo:rustc-env=TINY_NOTCH_EXE={}", placeholder.display());
+        None => {
+            // Placeholder so `cargo check` works before the app is
+            // built; the real build sets BRIM_EXE to the release exe.
+            let placeholder =
+                Path::new(&std::env::var("OUT_DIR").unwrap()).join("brim-placeholder.bin");
+            let _ = std::fs::write(&placeholder, b"");
+            println!("cargo:rustc-env=BRIM_EXE={}", placeholder.display());
+        }
     }
     embed_windows_icon();
     stub_libgcc();
@@ -64,7 +66,7 @@ fn stub_libgcc() {
 }
 
 /// Embed assets/icon.ico (+ version info) into both binaries
-/// (tiny-notch.exe and tiny-notch-setup.exe) so Explorer, the
+/// (brim.exe and brim-setup.exe) so Explorer, the
 /// taskbar, shortcuts and Settings > Apps all show the app icon.
 /// Uses windres (llvm-mingw / MinGW). If windres is unavailable
 /// (e.g. a plain MSVC toolchain) the build still succeeds and
@@ -104,12 +106,12 @@ fn embed_windows_icon() {
          \x20   BLOCK \"040904B0\"\n\
          \x20   BEGIN\n\
          \x20     VALUE \"CompanyName\", \"Mohamed Fetoh Ragab\"\n\
-         \x20     VALUE \"FileDescription\", \"Tiny Notch\"\n\
+         \x20     VALUE \"FileDescription\", \"Brim\"\n\
          \x20     VALUE \"FileVersion\", \"{version}\"\n\
-         \x20     VALUE \"InternalName\", \"tiny-notch\"\n\
+         \x20     VALUE \"InternalName\", \"brim\"\n\
          \x20     VALUE \"LegalCopyright\", \"Copyright (c) Mohamed Fetoh Ragab\"\n\
-         \x20     VALUE \"OriginalFilename\", \"tiny-notch.exe\"\n\
-         \x20     VALUE \"ProductName\", \"Tiny Notch\"\n\
+         \x20     VALUE \"OriginalFilename\", \"brim.exe\"\n\
+         \x20     VALUE \"ProductName\", \"Brim\"\n\
          \x20     VALUE \"ProductVersion\", \"{version}\"\n\
          \x20   END\n\
          \x20 END\n\
@@ -119,8 +121,8 @@ fn embed_windows_icon() {
          \x20 END\n\
          END\n"
     );
-    let rc_path = out_dir.join("tiny-notch.rc");
-    let obj_path = out_dir.join("tiny-notch-res.o");
+    let rc_path = out_dir.join("brim.rc");
+    let obj_path = out_dir.join("brim-res.o");
     if std::fs::write(&rc_path, rc).is_err() {
         return;
     }
@@ -164,7 +166,7 @@ fn find_windres(manifest: &Path) -> Option<PathBuf> {
         }
     }
     // Local llvm-mingw layout used for cross-building from Linux:
-    // <workspace>/.llvm-mingw/bin next to projects/tiny-notch.
+    // <workspace>/.llvm-mingw/bin next to projects/tony-notch.
     let cand = manifest
         .join("..")
         .join("..")

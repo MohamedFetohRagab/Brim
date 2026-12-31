@@ -377,7 +377,7 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
                                 }
                                 Err(e) => {
                                     ui.memory_mut(|m| {
-                                        m.data.insert_temp(egui::Id::new("tiny-gif-error"), e)
+                                        m.data.insert_temp(egui::Id::new("brim-gif-error"), e)
                                     });
                                 }
                             }
@@ -394,7 +394,7 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
                     }
                 });
                 if let Some(err) =
-                    ui.memory(|m| m.data.get_temp::<String>(egui::Id::new("tiny-gif-error")))
+                    ui.memory(|m| m.data.get_temp::<String>(egui::Id::new("brim-gif-error")))
                 {
                     ui.add_space(5.0);
                     theme::label(

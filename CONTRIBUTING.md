@@ -1,10 +1,10 @@
 # Contributing
 
-Thanks for your interest in Tiny Notch!
+Thanks for your interest in Brim!
 
 - **Bug reports:** open an issue with your Windows version, what you
   expected, what happened, and a screenshot if it's visual. Check
-  `%APPDATA%\TinyNotch\log.txt` first and include the relevant
+  `%APPDATA%\Brim\log.txt` first and include the relevant
   lines — the log contains operational facts only (no notification
   text, lyrics queries, or picked file paths), so it is safe to
   share.
@@ -14,7 +14,7 @@ Thanks for your interest in Tiny Notch!
   existing code style. Performance and low memory use are top
   priorities — please avoid heavy dependencies and background
   polling where an event exists.
-- Tiny Notch is Windows-only; please test on a real Windows machine
+- Brim is Windows-only; please test on a real Windows machine
   before submitting changes to Windows API code. A green Linux
   cross-build or preview screenshot is not proof Windows behavior
   works.
