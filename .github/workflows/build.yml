@@ -1,0 +1,105 @@
+name: Build Brim
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Pinned to the exact toolchain the project is developed and
+  # verified with locally (LLVM 23.1.8).
+  LLVM_MINGW_VERSION: "20261215"
+
+jobs:
+  build-windows:
+    # Cross-compile from Linux with llvm-mingw, mirroring the local
+    # verified build exactly. Building on windows-latest failed with
+    # both the MSVC target and the windows-gnu target, so CI does
+    # not use a Windows runner at all.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable, windows-gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      # No cargo cache: a cache keyed only by target was shared
+      # between the old windows-latest runs and these ubuntu-latest
+      # runs, restoring incompatible target artifacts and failing
+      # the build. A clean build is a few minutes; reliability wins.
+
+      # llvm-mingw provides the linker (x86_64-w64-mingw32-clang,
+      # named in .cargo/config.toml), the archiver, and windres,
+      # which build.rs uses to embed assets/icon.ico + version info
+      # into the exes. This is the Linux cross-compiler package.
+      - name: Install llvm-mingw
+        run: |
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -fL "$url" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP/llvm-mingw" --strip-components=1
+          echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/llvm-mingw/bin/x86_64-w64-mingw32-clang" --version
+          "$RUNNER_TEMP/llvm-mingw/bin/x86_64-w64-mingw32-windres" --version
+
+      - name: Format and lint
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all --check
+          cargo clippy --target x86_64-pc-windows-gnu --bin tiny-notch
+
+      - name: Build app (release)
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu --bin tiny-notch
+
+      - name: Build installer (app embedded)
+        env:
+          TINY_NOTCH_EXE: ${{ github.workspace }}/target/x86_64-pc-windows-gnu/release/tiny-notch.exe
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu --bin tiny-notch-setup
+
+      # A stray non-system DLL (libunwind.dll) once broke a release.
+      - name: Check DLL imports
+        run: |
+          for exe in target/x86_64-pc-windows-gnu/release/tiny-notch*.exe; do
+            if x86_64-w64-mingw32-objdump -p "$exe" | grep -iE 'DLL Name: (libunwind|libgcc|libwinpthread|libc\+\+)'; then
+              echo "::error::$exe needs a DLL that Windows does not ship"
+              exit 1
+            fi
+          done
+
+      - name: Package zip
+        run: |
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/tiny-notch.exe dist/
+          cp target/x86_64-pc-windows-gnu/release/tiny-notch-setup.exe dist/
+          cp README.md dist/
+          cd dist && zip -r ../tiny-notch-windows.zip .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: brim-windows
+          path: tiny-notch-windows.zip
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: tiny-notch-windows.zip
+          generate_release_notes: true
+
+  test-windows:
+    # Unit tests only run on Windows. Advisory until the first green
+    # run, so a runner linking problem cannot block the release build.
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --bin tiny-notch
