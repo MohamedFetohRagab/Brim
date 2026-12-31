@@ -1006,7 +1006,7 @@ impl eframe::App for NotchApp {
         // Keyboard: editor (or any focused text field) must
         // activate the window or typing goes to the app below.
         win::set_keyboard_wanted(editor_open || ctx.wants_keyboard_input(), self.hwnd_raw);
-        if editor_open {
+        if editor_open && !self.manual_retract {
             self.expanded = true;
             self.revealed = true;
             self.manual_retract = false;
@@ -1018,10 +1018,9 @@ impl eframe::App for NotchApp {
         // No context menu, no other action. Reveal is the usual
         // top-edge hover; suppress prevents an instant bounce-back
         // while the mouse is still over the shrinking pill/top edge.
-        if !self.hidden
-            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
-            && self.cursor_inside(ctx)
-        {
+        let right_click = win::take_right_click()
+            || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+        if !self.hidden && right_click && self.cursor_inside(ctx) {
             self.expanded = false;
             self.revealed = false;
             self.manual_retract = true;
@@ -2092,7 +2091,11 @@ impl NotchApp {
                 } else {
                     icons::draw(ui.painter(), rect.center(), page.icon(), 18.0, fg);
                 }
-                let resp = theme::pointer(resp).on_hover_text(page.label());
+                // No hover tooltip: egui draws it below the
+                // nav, outside the notch, where it looked
+                // broken (1 Jan 2027). The selected pill
+                // already shows the page label.
+                let resp = theme::pointer(resp);
                 if resp.clicked() && !selected {
                     self.page = *page;
                     if *page == Page::Devices {

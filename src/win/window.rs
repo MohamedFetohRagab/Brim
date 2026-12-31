@@ -239,6 +239,13 @@ unsafe extern "system" fn notch_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_RBUTTONDOWN {
+        // Right-click hides the notch. Record it here, at the
+        // window-proc level: egui's secondary-button event can
+        // be eaten by activation changes (keyboard-focus fix,
+        // 1 Jan 2027) and the hide silently stopped working.
+        RIGHT_CLICK_PENDING.store(true, Ordering::SeqCst);
+    }
     if msg == WM_MOUSEACTIVATE {
         // Normally never steal focus (MA_NOACTIVATE) — but while
         // a text field wants the keyboard (notes editor), the
@@ -497,6 +504,12 @@ pub fn spawn_cursor_watcher(hwnd_raw: isize, ctx: eframe::egui::Context) {
 }
 
 static KEYBOARD_WANTED: AtomicBool = AtomicBool::new(false);
+static RIGHT_CLICK_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// True once per right-click on the notch window.
+pub fn take_right_click() -> bool {
+    RIGHT_CLICK_PENDING.swap(false, Ordering::SeqCst)
+}
 
 /// Text-entry mode: while wanted, mouse clicks activate the
 /// notch window and we take foreground+focus once on the

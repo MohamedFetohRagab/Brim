@@ -250,6 +250,12 @@ pub fn ui(
                                 )
                                 .with_texture(tex.id(), uv),
                             );
+                            ui.painter().rect_stroke(
+                                thumb_rect,
+                                theme::RADIUS_SMALL,
+                                egui::Stroke::new(1.0_f32, theme::border()),
+                                egui::StrokeKind::Inside,
+                            );
                             drew_image = true;
                         }
                     }

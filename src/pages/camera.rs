@@ -77,28 +77,36 @@ pub fn ui(
         painter.rect_filled(rect, egui::CornerRadius::same(16), card());
         if let Some(tex) = &page.texture {
             if cam.status.starts_with("Camera on") || cam.recording {
-                // Aspect-fit (cover) inside the preview rect.
+                // Cover-crop via UV, drawn exactly into the
+                // rounded preview rect (overflow hidden):
+                // the mesh used to be larger than the rect and
+                // spilled past the border radius (1 Jan 2027).
                 let (fw, fh) = page.frame_size;
-                let draw = if fw > 0 && fh > 0 {
-                    let scale = (rect.width() / fw as f32).max(rect.height() / fh as f32);
-                    egui::Rect::from_center_size(
-                        rect.center(),
-                        egui::vec2(fw as f32 * scale, fh as f32 * scale),
+                let rect_aspect = rect.width() / rect.height().max(1.0);
+                let img_aspect = if fw > 0 && fh > 0 {
+                    fw as f32 / fh as f32
+                } else {
+                    rect_aspect
+                };
+                let (mut u0, mut u1, v0, v1) = if img_aspect > rect_aspect {
+                    let w = rect_aspect / img_aspect;
+                    ((1.0 - w) / 2.0, (1.0 + w) / 2.0, 0.0, 1.0)
+                } else {
+                    let h = img_aspect / rect_aspect;
+                    (0.0, 1.0, (1.0 - h) / 2.0, (1.0 + h) / 2.0)
+                };
+                if cfg.camera_mirror {
+                    std::mem::swap(&mut u0, &mut u1);
+                }
+                let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
+                painter.add(
+                    egui::epaint::RectShape::filled(
+                        rect,
+                        egui::CornerRadius::same(16),
+                        egui::Color32::WHITE,
                     )
-                } else {
-                    rect
-                };
-                // Mirror preview (Settings, default on).
-                let uv = if cfg.camera_mirror {
-                    egui::Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
-                } else {
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
-                };
-                let mut mesh = egui::Mesh::with_texture(tex.id());
-                mesh.add_rect_with_uv(draw, uv, egui::Color32::WHITE);
-                painter.add(egui::Shape::mesh(mesh));
-                // Rounded corners: repaint corner wedges is
-                // complex; stroke a rounded border on top.
+                    .with_texture(tex.id(), uv),
+                );
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::same(16),
