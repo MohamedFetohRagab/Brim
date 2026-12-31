@@ -569,3 +569,289 @@ pub const ACCENTS: &[(&str, (u8, u8, u8))] = &[
     ("Teal", (45, 212, 191)),
     ("White", (245, 245, 245)),
 ];
+
+// ---- Modern controls (shadcn-style, 1 Jan 2027) ----
+// One button/input recipe: h-8/h-9, rounded-md (9px), px-3.5,
+// text-sm medium, hover wash, press inset, 2px focus ring with
+// offset. Variants: Primary / Secondary / Ghost / Destructive.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Btn {
+    Primary,
+    Secondary,
+    Ghost,
+    Destructive,
+}
+
+/// Modern button. `width` 0 = hug label. Returns clicked.
+pub fn button(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: Btn,
+    accent: egui::Color32,
+    width: f32,
+) -> bool {
+    button_selected(ui, label, variant, accent, width, false)
+}
+
+pub fn button_selected(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: Btn,
+    accent: egui::Color32,
+    width: f32,
+    selected: bool,
+) -> bool {
+    let font = egui::FontId::proportional(13.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), text())
+        .size()
+        .x;
+    let w = if width > 0.0 { width } else { text_w + 28.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
+    let resp = pointer(resp);
+    let (hover, press) = interaction(ui, &resp);
+    let r = rect.shrink(press * 0.6);
+    let (fill, fg, stroke) = match variant {
+        Btn::Primary => (
+            accent.gamma_multiply(0.92 + hover * 0.13 - press * 0.08),
+            on_accent(accent),
+            accent.gamma_multiply(0.9),
+        ),
+        Btn::Destructive => (
+            danger().gamma_multiply(0.16 + hover * 0.14),
+            danger_soft(),
+            danger().gamma_multiply(0.35),
+        ),
+        Btn::Ghost if !selected => (
+            egui::Color32::TRANSPARENT
+                .gamma_multiply(0.0)
+                .lerp_to_gamma(accent.gamma_multiply(0.16), hover),
+            text_dim().lerp_to_gamma(text(), hover),
+            egui::Color32::TRANSPARENT,
+        ),
+        _ => (
+            if selected {
+                accent.gamma_multiply(0.22 + hover * 0.08)
+            } else {
+                card().lerp_to_gamma(accent.gamma_multiply(0.18), hover)
+            },
+            if selected { accent } else { text() },
+            if selected {
+                accent.gamma_multiply(0.55)
+            } else {
+                border().lerp_to_gamma(accent.gamma_multiply(0.55), hover)
+            },
+        ),
+    };
+    ui.painter().rect_filled(r, 9.0, fill);
+    if stroke != egui::Color32::TRANSPARENT {
+        ui.painter().rect_stroke(
+            r,
+            9.0,
+            egui::Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter()
+        .text(r.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            11.0,
+            egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.75)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    resp.clicked()
+}
+
+/// Small chip (reminder presets): h-7 pill, selected = accent.
+pub fn chip(ui: &mut egui::Ui, label: &str, selected: bool, accent: egui::Color32) -> bool {
+    let font = egui::FontId::proportional(12.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), text())
+        .size()
+        .x;
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(text_w + 22.0, 28.0), egui::Sense::click());
+    let resp = pointer(resp);
+    let (hover, press) = interaction(ui, &resp);
+    let r = rect.shrink(press * 0.5);
+    let (fill, fg) = if selected {
+        (accent, on_accent(accent))
+    } else {
+        (
+            card().lerp_to_gamma(accent.gamma_multiply(0.18), hover),
+            text_dim().lerp_to_gamma(text(), hover),
+        )
+    };
+    ui.painter().rect_filled(r, 14.0, fill);
+    ui.painter().rect_stroke(
+        r,
+        14.0,
+        egui::Stroke::new(
+            1.0_f32,
+            if selected {
+                accent
+            } else {
+                border().lerp_to_gamma(accent.gamma_multiply(0.55), hover)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .text(r.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            16.0,
+            egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.75)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    resp.clicked()
+}
+
+/// Modern text input: exact width (no left shift), px-3 py-2,
+/// rounded-md, hover border, focus = accent border + ring.
+pub fn input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    rows: usize,
+    accent: egui::Color32,
+) -> egui::Response {
+    let height = if rows <= 1 {
+        38.0
+    } else {
+        20.0 * rows as f32 + 18.0
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 9.0, card());
+    let inner = rect.shrink2(egui::vec2(12.0, 9.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    // Scoped style: no egui frame/selection surprises.
+    {
+        let v = &mut child.style_mut().visuals;
+        v.extreme_bg_color = egui::Color32::TRANSPARENT;
+        v.selection.bg_fill = accent.gamma_multiply(0.45);
+        v.text_cursor.stroke = egui::Stroke::new(1.5_f32, accent);
+    }
+    let edit = if rows <= 1 {
+        egui::TextEdit::singleline(value)
+    } else {
+        egui::TextEdit::multiline(value).desired_rows(rows)
+    };
+    let resp = child.add_sized(
+        inner.size(),
+        edit.hint_text(egui::RichText::new(hint).size(13.0).color(text_faint()))
+            .font(egui::FontId::proportional(13.5))
+            .text_color(text())
+            .frame(false)
+            .desired_width(inner.width()),
+    );
+    let focused = resp.has_focus();
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    ui.painter().rect_stroke(
+        rect,
+        9.0,
+        egui::Stroke::new(
+            if focused { 1.5_f32 } else { 1.0_f32 },
+            if focused {
+                accent
+            } else if hovered {
+                accent.gamma_multiply(0.55)
+            } else {
+                border()
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if focused {
+        ui.painter().rect_stroke(
+            rect.expand(2.5),
+            11.5,
+            egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.45)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    resp
+}
+
+/// Modern segmented select (shadcn-style): one pill container,
+/// selected segment = accent fill, hover = accent tint, focus ring.
+pub fn segmented(
+    ui: &mut egui::Ui,
+    options: &[&str],
+    selected: usize,
+    accent: egui::Color32,
+) -> Option<usize> {
+    let font = egui::FontId::proportional(12.0);
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|o| {
+            ui.painter()
+                .layout_no_wrap(o.to_string(), font.clone(), text())
+                .size()
+                .x
+                + 20.0
+        })
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 32.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, card());
+    ui.painter().rect_stroke(
+        rect,
+        10.0,
+        egui::Stroke::new(1.0_f32, border()),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.min.x + 2.0;
+    let mut clicked = None;
+    for (i, (label, w)) in options.iter().zip(&widths).enumerate() {
+        let seg = egui::Rect::from_min_size(egui::pos2(x, rect.min.y + 2.0), egui::vec2(*w, 28.0));
+        let resp = pointer(ui.interact(
+            seg,
+            ui.id().with(("segmented", i, *label)),
+            egui::Sense::click(),
+        ));
+        let (hover, press) = interaction(ui, &resp);
+        let r = seg.shrink(press * 0.5);
+        let (fill, fg) = if i == selected {
+            (accent, on_accent(accent))
+        } else {
+            (
+                egui::Color32::TRANSPARENT.lerp_to_gamma(accent.gamma_multiply(0.18), hover),
+                text_dim().lerp_to_gamma(text(), hover),
+            )
+        };
+        ui.painter().rect_filled(r, 8.0, fill);
+        ui.painter().text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            font.clone(),
+            fg,
+        );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                seg.expand(1.5),
+                9.5,
+                egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.75)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        if resp.clicked() && i != selected {
+            clicked = Some(i);
+        }
+        x += w;
+    }
+    clicked
+}

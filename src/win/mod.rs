@@ -67,6 +67,7 @@ mod imp {
         1.0
     }
     pub fn install_hit_test(_hwnd: isize) {}
+    pub fn set_keyboard_wanted(_wanted: bool, _hwnd: isize) {}
     pub fn set_pill_hit_rect(_l: i32, _t: i32, _r: i32, _b: i32) {}
     pub fn update_click_through(
         _hwnd: isize,

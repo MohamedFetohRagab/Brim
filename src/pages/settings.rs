@@ -59,24 +59,22 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
                 theme::label(ui, theme::faint(&shown));
                 ui.add_space(7.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Choose folder…").clicked() {
+                    if theme::button(ui, "Choose folder…", theme::Btn::Primary, accent, 0.0) {
                         if let Some(path) = crate::win::pick_folder() {
                             cfg.camera_folder = path;
                             changed = true;
                         }
                     }
-                    if !cfg.camera_folder.is_empty() && ui.button("Use default").clicked() {
+                    if !cfg.camera_folder.is_empty()
+                        && theme::button(ui, "Use default", theme::Btn::Secondary, accent, 0.0)
+                    {
                         cfg.camera_folder = String::new();
                         changed = true;
                     }
                 });
-            });
-            ui.add_space(theme::SPACE_MD);
-
-            // Camera customization (1 Jan 2027).
-            theme::label(ui, theme::section("Camera options"));
-            ui.add_space(7.0);
-            theme::card_frame().show(ui, |ui| {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
                 icon_row(ui, icons::CAMERA, accent, "Mirror preview", |ui| {
                     if theme::toggle(ui, &mut cfg.camera_mirror, accent) {
                         changed = true;
@@ -128,10 +126,7 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
                 ui.add_space(7.0);
                 ui.horizontal_wrapped(|ui| {
                     let style_selected = !cfg.notes_color_explicit;
-                    if ui
-                        .add(egui::Button::new("Accent").selected(style_selected))
-                        .clicked()
-                        && cfg.notes_color_explicit
+                    if theme::chip(ui, "Accent", style_selected, accent) && cfg.notes_color_explicit
                     {
                         cfg.notes_color_explicit = false;
                         changed = true;
@@ -659,21 +654,17 @@ fn choice_row(
     label: &str,
     options: &[(bool, &str)],
     value: &mut bool,
-    _accent: egui::Color32,
+    accent: egui::Color32,
     changed: &mut bool,
 ) {
     ui.horizontal(|ui| {
         theme::label(ui, theme::body(label));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (v, text) in options.iter().rev() {
-                if ui
-                    .add(egui::Button::new(*text).selected(*value == *v))
-                    .clicked()
-                    && *value != *v
-                {
-                    *value = *v;
-                    *changed = true;
-                }
+            let labels: Vec<&str> = options.iter().map(|o| o.1).collect();
+            let sel = options.iter().position(|o| o.0 == *value).unwrap_or(0);
+            if let Some(i) = theme::segmented(ui, &labels, sel, accent) {
+                *value = options[i].0;
+                *changed = true;
             }
         });
     });
@@ -683,21 +674,17 @@ fn choice_row_u32(
     label: &str,
     options: &[(u32, &str)],
     value: &mut u32,
-    _accent: egui::Color32,
+    accent: egui::Color32,
     changed: &mut bool,
 ) {
     ui.horizontal(|ui| {
         theme::label(ui, theme::body(label));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (v, text) in options.iter().rev() {
-                if ui
-                    .add(egui::Button::new(*text).selected(*value == *v))
-                    .clicked()
-                    && *value != *v
-                {
-                    *value = *v;
-                    *changed = true;
-                }
+            let labels: Vec<&str> = options.iter().map(|o| o.1).collect();
+            let sel = options.iter().position(|o| o.0 == *value).unwrap_or(0);
+            if let Some(i) = theme::segmented(ui, &labels, sel, accent) {
+                *value = options[i].0;
+                *changed = true;
             }
         });
     });
@@ -707,21 +694,17 @@ fn choice_row_i64(
     label: &str,
     options: &[(i64, &str)],
     value: &mut i64,
-    _accent: egui::Color32,
+    accent: egui::Color32,
     changed: &mut bool,
 ) {
     ui.horizontal(|ui| {
         theme::label(ui, theme::body(label));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (v, text) in options.iter().rev() {
-                if ui
-                    .add(egui::Button::new(*text).selected(*value == *v))
-                    .clicked()
-                    && *value != *v
-                {
-                    *value = *v;
-                    *changed = true;
-                }
+            let labels: Vec<&str> = options.iter().map(|o| o.1).collect();
+            let sel = options.iter().position(|o| o.0 == *value).unwrap_or(0);
+            if let Some(i) = theme::segmented(ui, &labels, sel, accent) {
+                *value = options[i].0;
+                *changed = true;
             }
         });
     });

@@ -240,7 +240,16 @@ unsafe extern "system" fn notch_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
-        return LRESULT(3); // MA_NOACTIVATE: never steal focus
+        // Normally never steal focus (MA_NOACTIVATE) — but while
+        // a text field wants the keyboard (notes editor), the
+        // click MUST activate us or keystrokes go to the app
+        // underneath and typing silently does nothing (the
+        // 1 Jan 2027 notes bug).
+        return if KEYBOARD_WANTED.load(Ordering::SeqCst) {
+            LRESULT(1) // MA_ACTIVATE
+        } else {
+            LRESULT(3) // MA_NOACTIVATE
+        };
     }
     if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
         // Audit W-1/W-2: resolution/DPI/monitor topology
@@ -485,4 +494,41 @@ pub fn spawn_cursor_watcher(hwnd_raw: isize, ctx: eframe::egui::Context) {
             }
         }
     });
+}
+
+static KEYBOARD_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Text-entry mode: while wanted, mouse clicks activate the
+/// notch window and we take foreground+focus once on the
+/// rising edge so WM_CHAR reaches egui's TextEdit. Called
+/// every frame from app.rs with editor-open || egui
+/// wants_keyboard_input; only the transition acts, so we
+/// never fight the user for focus afterwards.
+pub fn set_keyboard_wanted(wanted: bool, hwnd_raw: isize) {
+    let was = KEYBOARD_WANTED.swap(wanted, Ordering::SeqCst);
+    if !wanted || was || hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        // AttachThreadInput lets SetForegroundWindow succeed
+        // despite the foreground lock (we just received the
+        // click that opened/focused the editor).
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let my_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != my_thread
+            && AttachThreadInput(my_thread, fg_thread, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(my_thread, fg_thread, false);
+        }
+    }
 }
