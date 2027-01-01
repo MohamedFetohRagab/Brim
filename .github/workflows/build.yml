@@ -7,28 +7,39 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Least privilege: read-only by default; only the publish job
+# gets contents: write. Actions are pinned by commit SHA.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Pinned to the exact toolchain the project is developed and
   # verified with locally (LLVM 23.1.8).
   LLVM_MINGW_VERSION: "20261215"
+  # SHA256 of llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+  # (digest published on the llvm-mingw GitHub release).
+  LLVM_MINGW_SHA256: "7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be"
+  # Size budget for brim.exe: ~5.22 MB at 1.0.0, fail above
+  # roughly +10% so size creep is a deliberate decision.
+  BRIM_EXE_MAX_BYTES: "5750000"
 
 jobs:
   build-windows:
     # Cross-compile from Linux with llvm-mingw, mirroring the local
-    # verified build exactly. Building on windows-latest failed with
-    # both the MSVC target and the windows-gnu target, so CI does
-    # not use a Windows runner at all.
+    # verified build exactly. Building the release packages on
+    # windows-latest failed with both the MSVC target and the
+    # windows-gnu target, so packaging stays on Linux; Windows
+    # runners are used for tests and the smoke run below.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust (stable, windows-gnu target)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable branch, pinned
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-gnu
+          components: rustfmt
 
       # No cargo cache: a cache keyed only by target was shared
       # between the old windows-latest runs and these ubuntu-latest
@@ -43,17 +54,15 @@ jobs:
         run: |
           url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
           curl -fL "$url" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "${LLVM_MINGW_SHA256}  $RUNNER_TEMP/llvm-mingw.tar.xz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/llvm-mingw"
           tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP/llvm-mingw" --strip-components=1
           echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/llvm-mingw/bin/x86_64-w64-mingw32-clang" --version
           "$RUNNER_TEMP/llvm-mingw/bin/x86_64-w64-mingw32-windres" --version
 
-      - name: Format and lint
-        run: |
-          rustup component add rustfmt clippy
-          cargo fmt --all --check
-          cargo clippy --target x86_64-pc-windows-gnu --bin brim
+      - name: Format check
+        run: cargo fmt --all --check
 
       - name: Build app (release)
         run: cargo build --release --locked --target x86_64-pc-windows-gnu --bin brim
@@ -72,6 +81,19 @@ jobs:
               exit 1
             fi
           done
+
+      # Size budget: brim.exe was ~5.22 MB at 1.0.0. Fail if it
+      # grows past ~+10% without a deliberate budget bump here.
+      - name: Check exe size budget
+        run: |
+          size=$(stat -c%s target/x86_64-pc-windows-gnu/release/brim.exe)
+          setup=$(stat -c%s target/x86_64-pc-windows-gnu/release/brim-setup.exe)
+          echo "brim.exe: $size bytes (budget $BRIM_EXE_MAX_BYTES)"
+          echo "brim-setup.exe: $setup bytes (embeds brim.exe, informational)"
+          if [ "$size" -gt "$BRIM_EXE_MAX_BYTES" ]; then
+            echo "::error::brim.exe is $size bytes, over the $BRIM_EXE_MAX_BYTES budget"
+            exit 1
+          fi
 
       - name: Package zip
         run: |
@@ -97,7 +119,7 @@ jobs:
       # publish job (below) can download and publish them
       # without rebuilding. No publishing happens in this job.
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: brim-windows
           path: |
@@ -105,13 +127,50 @@ jobs:
             brim-*-x64.zip
           if-no-files-found: error
 
+  clippy:
+    # Hard gate: clippy -D warnings, all targets, Windows target.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install Rust (stable, windows-gnu target)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable branch, pinned
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-gnu
+          components: clippy
+      - name: Install llvm-mingw
+        run: |
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -fL "$url" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "${LLVM_MINGW_SHA256}  $RUNNER_TEMP/llvm-mingw.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP/llvm-mingw" --strip-components=1
+          echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+
+  audit:
+    # Dependency advisories gate: a known vulnerability in
+    # Cargo.lock fails the job and blocks publishing.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        with:
+          tool: cargo-audit
+      - name: Cargo audit
+        run: cargo audit
+
   test-windows:
     # Unit tests only run on Windows. Required: the publish job
     # needs this job, so a test failure blocks the release.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable branch, pinned
+        with:
+          toolchain: stable
       - run: cargo test --locked --bin brim
 
   smoke-windows:
@@ -124,7 +183,7 @@ jobs:
     runs-on: windows-latest
     needs: build-windows
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: brim-windows
       - name: Unpack
@@ -139,7 +198,7 @@ jobs:
           using System; using System.Runtime.InteropServices;
           public class Win {
             [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
-            [DllImport("user32.dll")] public static extern IntPtr GetConsoleWindow();
+            [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
             [DllImport("user32.dll")] public static extern bool EnumWindows(Func<IntPtr,IntPtr,bool> cb, IntPtr l);
             [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -190,10 +249,33 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Brim smoke exited with code $($p.ExitCode), expected 0" }
           $count = (Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full').Count
           if ($count -ne 12) { throw "expected 12 page shots, got $count" }
+          # Content assertion: a blank or obscured shot must
+          # fail, not just exist. Sample the crop; a real page
+          # has many colours and no single colour covering
+          # >95% (desktop + notch background together are far
+          # below that). A blank/black/covered shot trips both.
+          foreach ($shot in Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full') {
+            $img = [System.Drawing.Bitmap]::FromFile($shot.FullName)
+            $colors = @{}
+            $samples = 0
+            for ($y = 0; $y -lt $img.Height; $y += 4) {
+              for ($x = 0; $x -lt $img.Width; $x += 4) {
+                $argb = $img.GetPixel($x, $y).ToArgb()
+                $colors[$argb] = 1 + [int]$colors[$argb]
+                $samples++
+              }
+            }
+            $img.Dispose()
+            $dominant = ($colors.Values | Measure-Object -Maximum).Maximum
+            $share = $dominant / $samples
+            Write-Host "$($shot.Name): $($colors.Count) sampled colours, dominant $([math]::Round($share * 100, 1))%"
+            if ($colors.Count -lt 20) { throw "$($shot.Name) looks blank: only $($colors.Count) sampled colours" }
+            if ($share -gt 0.95) { throw "$($shot.Name) looks blank/obscured: one colour covers $([math]::Round($share * 100, 1))%" }
+          }
           Get-ChildItem shots | Select-Object Name,Length
       - name: Upload screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: brim-smoke-screenshots
           path: shots/
@@ -204,22 +286,28 @@ jobs:
     # code 0) all pass, and only for a v* tag or a manual dispatch.
     # On branches/PRs this job is skipped; the other jobs still run.
     runs-on: ubuntu-latest
-    needs: [build-windows, test-windows, smoke-windows]
+    permissions:
+      contents: write
+    needs: [build-windows, clippy, audit, test-windows, smoke-windows]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
       - name: Download build artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: brim-windows
 
       - name: Verify release assets present
         run: ls -l brim-windows.zip brim-*-x64.zip
 
+      - name: Generate SHA256SUMS
+        run: sha256sum brim-windows.zip brim-*-x64.zip | tee SHA256SUMS
+
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}
           files: |
             brim-windows.zip
             brim-*-x64.zip
+            SHA256SUMS
           generate_release_notes: true
