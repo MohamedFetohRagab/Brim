@@ -27,6 +27,7 @@ pub struct NotchApp {
     hover_since: Option<Instant>,
     leave_since: Option<Instant>,
     expanded: bool,
+    smoke_start: Option<Instant>,
     force_open_until: Option<Instant>,
     hidden: bool,
     peek: Option<(Peek, Instant)>,
@@ -240,6 +241,7 @@ impl NotchApp {
             hover_since: None,
             leave_since: None,
             expanded: false,
+            smoke_start: std::env::var_os("BRIM_SMOKE").map(|_| Instant::now()),
             force_open_until: None,
             hidden: false,
             peek: None,
@@ -848,6 +850,27 @@ impl eframe::App for NotchApp {
             }
         }
         self.drain_channels(ctx);
+        // CI smoke mode (BRIM_SMOKE=1): force expanded and
+        // cycle every page 1.4s so windows-latest screenshots
+        // show real pages; exit after one full cycle.
+        if let Some(start) = self.smoke_start {
+            let pages = self.visible_pages();
+            let idx = (start.elapsed().as_millis() / 1400) as usize;
+            if idx >= pages.len() {
+                crate::log::info("smoke cycle complete; exiting");
+                std::process::exit(0);
+            }
+            self.expanded = true;
+            self.revealed = true;
+            self.manual_retract = false;
+            self.last_activity = Instant::now();
+            if self.page != pages[idx] {
+                self.page = pages[idx];
+                self.page_changed_at = Instant::now();
+                crate::log::info(&format!("smoke page {}", pages[idx].label()));
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if self.cfg.show_shelf && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             self.page = Page::Shelf;
             self.force_open_until = Some(Instant::now() + Duration::from_secs(2));
