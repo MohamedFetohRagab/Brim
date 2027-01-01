@@ -37,8 +37,13 @@ struct Editor {
     /// Picker step: false = calendar (pick day), true = time
     /// picker in the calendar's place (user flow 1 Jan 2027).
     step_time: bool,
+    /// True after choosing a reminder preset: the calendar
+    /// closes and a reminder summary takes its place (the
+    /// calendar is not needed for a preset).
+    show_preset_summary: bool,
     focus_title: bool,
     error: String,
+    wheel_acc: [f32; 2],
 }
 
 impl Default for NotesState {
@@ -66,8 +71,10 @@ fn editor_base(when_unix: i64) -> Editor {
         minute: mm,
         calendar_picked: false,
         step_time: false,
+        show_preset_summary: false,
         focus_title: true,
         error: String::new(),
+        wheel_acc: [0.0, 0.0],
     }
 }
 
@@ -82,6 +89,7 @@ impl NotesState {
         let mut e = editor_base(now_unix() + 3600);
         if cfg.notes_default_reminder_mins > 0 {
             e.preset_mins = Some(cfg.notes_default_reminder_mins);
+            e.show_preset_summary = true;
         }
         self.editor = Some(e);
     }
@@ -165,7 +173,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
             theme::label(ui, theme::dim(&format!("· {}", state.notes.len())));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::button(ui, "+  Add note", theme::Btn::Primary, accent, 0.0) {
+            if add_note_button(ui, accent) {
                 state.open_new(cfg);
             }
         });
@@ -195,7 +203,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
             ui.set_width(ui.available_width() - 6.0);
             for note in &notes {
                 let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 58.0),
+                    egui::vec2(ui.available_width(), 66.0),
                     egui::Sense::click(),
                 );
                 let resp = theme::pointer(resp);
@@ -216,9 +224,13 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                     );
                 }
                 theme::focus_ring(ui.painter(), rect, theme::RADIUS_MEDIUM, &resp, accent);
-                ui.painter().circle_filled(
-                    egui::pos2(rect.min.x + 28.0, rect.center().y),
-                    16.0,
+                // Modern card: rounded-square icon tile.
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(
+                        egui::pos2(rect.min.x + 28.0, rect.center().y),
+                        egui::vec2(34.0, 34.0),
+                    ),
+                    11.0,
                     card_accent.gamma_multiply(0.14),
                 );
                 icons::draw(
@@ -233,7 +245,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                 } else {
                     note.title.clone()
                 };
-                let mut sub = note
+                let sub = note
                     .body
                     .lines()
                     .map(|l| l.trim())
@@ -241,12 +253,8 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                     .take(1)
                     .collect::<Vec<_>>()
                     .join(" ");
-                if let Some(t) = note.reminder_unix {
-                    if !sub.is_empty() {
-                        sub.push_str("  ·  ");
-                    }
-                    sub.push_str(&reminder_label(t));
-                }
+                // Reminder shown as its own pill (below), not
+                // glued onto the body text.
                 let text_rect = egui::Rect::from_min_max(
                     egui::pos2(rect.min.x + 54.0, rect.min.y + 7.0),
                     egui::pos2(rect.max.x - 76.0, rect.max.y - 5.0),
@@ -277,8 +285,34 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                         .selectable(false),
                     );
                 }
+                if let Some(t) = note.reminder_unix {
+                    let label = reminder_label(t);
+                    let pill_w = 18.0 + label.len() as f32 * 6.2;
+                    // Reminder pill at the FAR RIGHT of the
+                    // card (user correction), not beside title.
+                    let pill = egui::Rect::from_min_size(
+                        egui::pos2(rect.max.x - pill_w - 12.0, rect.max.y - 20.0),
+                        egui::vec2(pill_w, 15.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill, 7.5, card_accent.gamma_multiply(0.16));
+                    icons::draw(
+                        ui.painter(),
+                        egui::pos2(pill.min.x + 9.0, pill.center().y),
+                        icons::BELL,
+                        10.0,
+                        card_accent,
+                    );
+                    ui.painter().text(
+                        egui::pos2(pill.min.x + 17.0, pill.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(10.0),
+                        card_accent,
+                    );
+                }
                 let pin_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.max.x - 52.0, rect.center().y),
+                    egui::pos2(rect.max.x - 52.0, rect.min.y + 18.0),
                     egui::vec2(28.0, 28.0),
                 );
                 let pin_resp = theme::pointer(ui.interact(
@@ -305,7 +339,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                     },
                 );
                 let trash_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.max.x - 20.0, rect.center().y),
+                    egui::pos2(rect.max.x - 20.0, rect.min.y + 18.0),
                     egui::vec2(28.0, 28.0),
                 );
                 let trash_resp = theme::pointer(ui.interact(
@@ -363,121 +397,150 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
     let mut close = false;
     let mut save = false;
     let mut delete = false;
-    let avail = ui.available_width();
-    let picker_w = 178.0;
-    let form_w = (avail - picker_w - 14.0).max(200.0);
+    // NOT equal divs (user correction): left div is the
+    // wider New-note form; right div is calendar only.
+    let gap = 14.0;
+    let panel_w = 212.0; // right: calendar only
+    let left_w = (ui.available_width() - panel_w - gap).max(220.0);
+    let panel_h = ui.available_height().max(240.0);
+    let inner_w = left_w - 24.0;
     let editor = state.editor.as_mut().unwrap();
     ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(form_w);
-            ui.horizontal(|ui| {
-                theme::label(
-                    ui,
-                    theme::title(if editor.id.is_some() {
-                        "Edit note"
-                    } else {
-                        "New note"
-                    }),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::button_selected(
-                        ui,
-                        if editor.pinned { "Pinned" } else { "Pin" },
-                        theme::Btn::Ghost,
-                        accent,
-                        0.0,
-                        editor.pinned,
-                    ) {
-                        editor.pinned = !editor.pinned;
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            let title_resp = theme::input(ui, &mut editor.title, "Title", form_w, 1, accent);
-            if editor.focus_title {
-                title_resp.request_focus();
-                editor.focus_title = false;
-            }
-            ui.add_space(8.0);
-            theme::input(ui, &mut editor.body, "Write your note…", form_w, 4, accent);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                icons::ui_icon(ui, icons::BELL, 13.0, accent);
-                ui.add_space(2.0);
-                theme::label(ui, theme::body("Remind me"));
-                if editor.calendar_picked {
+        ui.spacing_mut().item_spacing.x = gap;
+        // LEFT div: title / body / reminder presets /
+        // Save + Cancel.
+        egui::Frame::new()
+            .fill(theme::card())
+            .stroke(egui::Stroke::new(1.0_f32, theme::border()))
+            .corner_radius(14.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_height(panel_h - 24.0);
+                ui.horizontal(|ui| {
                     theme::label(
                         ui,
-                        theme::dim(&format!(
-                            "· {} {} · {:02}:{:02}",
-                            editor.sel_day,
-                            MONTHS[(editor.cal_month - 1) as usize],
-                            editor.hour,
-                            editor.minute
-                        )),
+                        theme::title(if editor.id.is_some() {
+                            "Edit note"
+                        } else {
+                            "New note"
+                        }),
                     );
-                } else if let Some(t) = editor.keep_reminder {
-                    theme::label(ui, theme::dim(&format!("· {}", reminder_label(t))));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if theme::button_selected(
+                            ui,
+                            if editor.pinned { "Pinned" } else { "Pin" },
+                            theme::Btn::Ghost,
+                            accent,
+                            0.0,
+                            editor.pinned,
+                        ) {
+                            editor.pinned = !editor.pinned;
+                        }
+                        if editor.id.is_some()
+                            && theme::button(ui, "Delete", theme::Btn::Destructive, accent, 0.0)
+                        {
+                            delete = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let title_resp = theme::input(ui, &mut editor.title, "Title", inner_w, 1, accent);
+                if editor.focus_title {
+                    title_resp.request_focus();
+                    editor.focus_title = false;
                 }
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                for (label, mins) in [
-                    ("Off", None),
-                    ("15m", Some(15)),
-                    ("1h", Some(60)),
-                    ("3h", Some(180)),
-                    ("Tomorrow", Some(24 * 60)),
-                ] {
-                    let selected = !editor.calendar_picked
-                        && editor.preset_mins == mins
-                        && !(mins.is_none() && editor.keep_reminder.is_some());
-                    if theme::chip(ui, label, selected, accent) {
-                        editor.preset_mins = mins;
-                        editor.keep_reminder = None;
-                        editor.calendar_picked = false;
-                        editor.step_time = false;
-                        editor.error.clear();
+                ui.add_space(8.0);
+                theme::input(ui, &mut editor.body, "Write your note…", inner_w, 3, accent);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    icons::ui_icon(ui, icons::BELL, 13.0, accent);
+                    ui.add_space(2.0);
+                    theme::label(ui, theme::body("Reminder"));
+                    if editor.calendar_picked {
+                        theme::label(
+                            ui,
+                            theme::dim(&format!(
+                                "· {} {} · {:02}:{:02}",
+                                editor.sel_day,
+                                MONTHS[(editor.cal_month - 1) as usize],
+                                editor.hour,
+                                editor.minute
+                            )),
+                        );
+                    } else if let Some(t) = editor.keep_reminder {
+                        theme::label(ui, theme::dim(&format!("· {}", reminder_label(t))));
                     }
-                }
-            });
-            if !editor.error.is_empty() {
+                });
                 ui.add_space(6.0);
-                theme::label(
-                    ui,
-                    egui::RichText::new(editor.error.clone())
-                        .size(theme::TYPE_DIM)
-                        .color(theme::danger_soft()),
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if editor.id.is_some()
-                    && theme::button(ui, "Delete", theme::Btn::Destructive, accent, 0.0)
-                {
-                    delete = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if theme::button(ui, "Save note", theme::Btn::Primary, accent, 96.0) {
-                        save = true;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for (label, mins) in [
+                        ("No reminder", None),
+                        ("In 15 min", Some(15)),
+                        ("In 1 hour", Some(60)),
+                        ("Tomorrow", Some(24 * 60)),
+                    ] {
+                        let selected = !editor.calendar_picked
+                            && editor.preset_mins == mins
+                            && !(mins.is_none() && editor.keep_reminder.is_some());
+                        if theme::chip(ui, label, selected, accent) {
+                            editor.preset_mins = mins;
+                            editor.keep_reminder = None;
+                            editor.calendar_picked = false;
+                            editor.step_time = false;
+                            // Choosing a preset closes the
+                            // calendar: a summary replaces it.
+                            // "No reminder" keeps the calendar
+                            // available for an exact day.
+                            editor.show_preset_summary = mins.is_some();
+                            editor.error.clear();
+                        }
                     }
-                    if theme::button(ui, "Cancel", theme::Btn::Secondary, accent, 0.0) {
+                });
+                if !editor.show_preset_summary {
+                    ui.add_space(4.0);
+                    theme::label(
+                        ui,
+                        theme::faint("…or pick an exact day & time on the right →"),
+                    );
+                }
+                if !editor.error.is_empty() {
+                    ui.add_space(6.0);
+                    theme::label(
+                        ui,
+                        egui::RichText::new(editor.error.clone())
+                            .size(theme::TYPE_DIM)
+                            .color(theme::danger_soft()),
+                    );
+                }
+                // Pin Save/Cancel to the bottom of the left div,
+                // split exactly half / half.
+                let spacer = (ui.available_height() - 36.0).max(8.0);
+                ui.add_space(spacer);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let half = (inner_w - 8.0) / 2.0;
+                    if theme::button(ui, "Cancel", theme::Btn::Secondary, accent, half) {
                         close = true;
+                    }
+                    if theme::button(ui, "Save note", theme::Btn::Primary, accent, half) {
+                        save = true;
                     }
                 });
             });
-        });
-        ui.add_space(14.0);
-        // Right: day -> time picker, same slot.
+        // RIGHT div: same size. Calendar -> time wheel, or
+        // the preset summary when a preset was chosen.
         ui.vertical(|ui| {
-            ui.set_width(picker_w);
-            if editor.step_time {
-                time_picker_ui(ui, editor, accent, picker_w);
+            ui.set_width(panel_w);
+            ui.set_height(panel_h);
+            if editor.show_preset_summary && editor.preset_mins.is_some() {
+                preset_summary_ui(ui, editor, accent, panel_w, panel_h);
+            } else if editor.step_time {
+                time_picker_ui(ui, editor, accent, panel_w, panel_h);
             } else {
-                calendar_ui(ui, editor, accent, picker_w);
+                calendar_ui(ui, editor, accent, panel_w, panel_h);
             }
         });
     });
@@ -552,7 +615,77 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
     }
 }
 
-fn picker_card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+/// Right div after a reminder preset is chosen: the calendar
+/// is closed (not needed) and this summary replaces it, with
+/// a way back to picking an exact day & time.
+fn preset_summary_ui(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    accent: egui::Color32,
+    width: f32,
+    height: f32,
+) {
+    let mins = editor.preset_mins.unwrap_or(0);
+    let when = now_unix() + mins * 60;
+    let (_, mo, d, hh, mm) = unix_to_local_parts(when, crate::win::local_utc_offset_secs());
+    let preset_label = match mins {
+        15 => "In 15 minutes".to_string(),
+        60 => "In 1 hour".to_string(),
+        1440 => "Tomorrow".to_string(),
+        m if m % 60 == 0 => format!("In {} hours", m / 60),
+        m => format!("In {} minutes", m),
+    };
+    picker_card(ui, width, height, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(18.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 18.0, accent.gamma_multiply(0.16));
+            icons::draw(ui.painter(), rect.center(), icons::BELL, 26.0, accent);
+            ui.add_space(12.0);
+            theme::label(ui, theme::section("Reminder set"));
+            ui.add_space(6.0);
+            theme::label(
+                ui,
+                egui::RichText::new(preset_label)
+                    .size(20.0)
+                    .strong()
+                    .color(accent),
+            );
+            ui.add_space(4.0);
+            theme::label(
+                ui,
+                theme::dim(&format!(
+                    "{} {} · {:02}:{:02}",
+                    d,
+                    MONTHS[(mo - 1) as usize],
+                    hh,
+                    mm
+                )),
+            );
+            ui.add_space(8.0);
+            theme::label(
+                ui,
+                theme::faint("No calendar needed — it counts from saving."),
+            );
+        });
+        let spacer = (ui.available_height() - 36.0).max(8.0);
+        ui.add_space(spacer);
+        if theme::button(
+            ui,
+            "Pick exact day & time",
+            theme::Btn::Secondary,
+            accent,
+            width - 24.0,
+        ) {
+            editor.show_preset_summary = false;
+            editor.step_time = false;
+            editor.error.clear();
+        }
+    });
+}
+
+fn picker_card(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(theme::card())
         .stroke(egui::Stroke::new(1.0_f32, theme::border()))
@@ -560,12 +693,19 @@ fn picker_card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(width - 24.0);
+            ui.set_height(height - 24.0);
             add(ui);
         });
 }
 
-fn calendar_ui(ui: &mut egui::Ui, editor: &mut Editor, accent: egui::Color32, width: f32) {
-    picker_card(ui, width, |ui| {
+fn calendar_ui(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    accent: egui::Color32,
+    width: f32,
+    height: f32,
+) {
+    picker_card(ui, width, height, |ui| {
         theme::label(ui, theme::section("Pick a day"));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -678,6 +818,7 @@ fn calendar_ui(ui: &mut egui::Ui, editor: &mut Editor, accent: egui::Color32, wi
                         editor.sel_day = this;
                         editor.calendar_picked = true;
                         editor.step_time = true;
+                        editor.show_preset_summary = false;
                         editor.preset_mins = None;
                         editor.keep_reminder = None;
                         editor.error.clear();
@@ -688,85 +829,186 @@ fn calendar_ui(ui: &mut egui::Ui, editor: &mut Editor, accent: egui::Color32, wi
     });
 }
 
-fn time_picker_ui(ui: &mut egui::Ui, editor: &mut Editor, accent: egui::Color32, width: f32) {
-    picker_card(ui, width, |ui| {
+fn time_picker_ui(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    accent: egui::Color32,
+    width: f32,
+    height: f32,
+) {
+    picker_card(ui, width, height, |ui| {
+        // Change day at the TOP (user request).
+        ui.horizontal(|ui| {
+            if theme::button(ui, "‹  Change day", theme::Btn::Ghost, accent, 0.0) {
+                editor.step_time = false;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::label(
+                    ui,
+                    theme::dim(&format!(
+                        "{} {}",
+                        editor.sel_day,
+                        MONTHS[(editor.cal_month - 1) as usize]
+                    )),
+                );
+            });
+        });
+        ui.add_space(8.0);
         theme::label(ui, theme::section("Pick a time"));
-        ui.add_space(4.0);
+        ui.add_space(8.0);
+        // Scroll-wheel columns (hour : minute), like phone
+        // time pickers. Scroll or drag a column, or tap a value.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let col_w = (width - 24.0 - 8.0 - 18.0) / 2.0;
+            wheel_column(
+                ui,
+                &mut editor.hour,
+                23,
+                1,
+                &mut editor.wheel_acc[0],
+                accent,
+                col_w,
+            );
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 140.0), egui::Sense::hover());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                ":",
+                egui::FontId::proportional(22.0),
+                theme::text_dim(),
+            );
+            wheel_column(
+                ui,
+                &mut editor.minute,
+                59,
+                1,
+                &mut editor.wheel_acc[1],
+                accent,
+                col_w,
+            );
+        });
+        ui.add_space(8.0);
         theme::label(
             ui,
-            theme::dim(&format!(
-                "{} {} {}",
+            egui::RichText::new(format!(
+                "Reminder: {} {} · {:02}:{:02}",
                 editor.sel_day,
                 MONTHS[(editor.cal_month - 1) as usize],
-                editor.cal_year
-            )),
+                editor.hour,
+                editor.minute
+            ))
+            .size(theme::TYPE_DIM)
+            .color(accent),
         );
-        ui.add_space(10.0);
-        // Big HH : MM with steppers.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            stepper(ui, &mut editor.hour, 23, 1, accent);
-            theme::label(
-                ui,
-                egui::RichText::new(":")
-                    .size(24.0)
-                    .strong()
-                    .color(theme::text_dim()),
-            );
-            stepper(ui, &mut editor.minute, 59, 5, accent);
-        });
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            for (label, h, m) in [
-                ("9:00", 9, 0),
-                ("12:00", 12, 0),
-                ("18:00", 18, 0),
-                ("21:00", 21, 0),
-            ] {
-                let selected = editor.hour == h && editor.minute == m;
-                if theme::chip(ui, label, selected, accent) {
-                    editor.hour = h;
-                    editor.minute = m;
-                }
-            }
-        });
-        ui.add_space(12.0);
-        if theme::button(
-            ui,
-            "‹  Change day",
-            theme::Btn::Secondary,
-            accent,
-            width - 24.0,
-        ) {
-            editor.step_time = false;
-        }
     });
 }
 
-fn stepper(ui: &mut egui::Ui, value: &mut u32, max: u32, step: u32, accent: egui::Color32) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        if theme::button(ui, "+", theme::Btn::Secondary, accent, 52.0) {
-            *value = (*value + step) % (max + 1);
+/// One wheel column: 5 visible values, centre = selected in
+/// an accent pill, neighbours fade. Mouse wheel / drag /
+/// click all move it; wraps around.
+fn wheel_column(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    max: u32,
+    step: u32,
+    acc: &mut f32,
+    accent: egui::Color32,
+    width: f32,
+) {
+    let row_h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, row_h * 5.0),
+        egui::Sense::click_and_drag(),
+    );
+    let resp = theme::pointer(resp);
+    let count = max + 1;
+    let mut delta_steps: i64 = 0;
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        *acc += scroll;
+        while *acc >= 24.0 {
+            delta_steps -= 1;
+            *acc -= 24.0;
         }
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(52.0, 40.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 9.0, theme::card());
-        ui.painter().rect_stroke(
-            rect,
-            9.0,
-            egui::Stroke::new(1.0_f32, theme::border()),
-            egui::StrokeKind::Inside,
+        while *acc <= -24.0 {
+            delta_steps += 1;
+            *acc += 24.0;
+        }
+    }
+    if resp.dragged() {
+        *acc += resp.drag_delta().y;
+        while *acc >= row_h {
+            delta_steps -= 1;
+            *acc -= row_h;
+        }
+        while *acc <= -row_h {
+            delta_steps += 1;
+            *acc += row_h;
+        }
+    }
+    if delta_steps != 0 {
+        let v = (*value as i64 + delta_steps * step as i64).rem_euclid(count as i64);
+        *value = v as u32;
+    }
+    // Centre selection pill.
+    let centre = egui::Rect::from_center_size(rect.center(), egui::vec2(width, row_h));
+    ui.painter().rect_filled(centre, 10.0, accent);
+    for offset in -2i64..=2 {
+        let v = (*value as i64 + offset * step as i64).rem_euclid(count as i64) as u32;
+        let row = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.center().y + offset as f32 * row_h),
+            egui::vec2(width, row_h),
         );
+        let (size, color) = match offset {
+            0 => (19.0, theme::on_accent(accent)),
+            1 | -1 => (15.0, theme::text_dim()),
+            _ => (13.0, theme::text_faint()),
+        };
         ui.painter().text(
-            rect.center(),
+            row.center(),
             egui::Align2::CENTER_CENTER,
-            format!("{:02}", value),
-            egui::FontId::proportional(22.0),
-            theme::text(),
+            format!("{:02}", v),
+            egui::FontId::proportional(size),
+            color,
         );
-        if theme::button(ui, "−", theme::Btn::Secondary, accent, 52.0) {
-            *value = (*value + max + 1 - step) % (max + 1);
+        if offset != 0
+            && resp.clicked()
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|pos| row.contains(pos))
+        {
+            *value = v;
         }
-    });
+    }
+    theme::focus_ring(ui.painter(), centre, 10.0, &resp, accent);
+}
+
+/// Modern Add-note pill: accent circle with a drawn plus +
+/// label, hover lift. (The old "+  Add note" text button
+/// looked cheap — user request.)
+fn add_note_button(ui: &mut egui::Ui, accent: egui::Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(118.0, 34.0), egui::Sense::click());
+    let resp = theme::pointer(resp);
+    let (hover, press) = theme::interaction(ui, &resp);
+    let draw = rect.shrink(press * 0.5);
+    ui.painter()
+        .rect_filled(draw, 17.0, accent.gamma_multiply(0.92 + hover * 0.08));
+    let c = egui::pos2(draw.min.x + 19.0, draw.center().y);
+    let fg = theme::on_accent(accent);
+    ui.painter().circle_filled(c, 10.0, fg.gamma_multiply(0.22));
+    let s = egui::Stroke::new(2.0_f32, fg);
+    ui.painter()
+        .line_segment([c - egui::vec2(4.5, 0.0), c + egui::vec2(4.5, 0.0)], s);
+    ui.painter()
+        .line_segment([c - egui::vec2(0.0, 4.5), c + egui::vec2(0.0, 4.5)], s);
+    ui.painter().text(
+        egui::pos2(draw.min.x + 36.0, draw.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Add note",
+        egui::FontId::proportional(13.0),
+        fg,
+    );
+    theme::focus_ring(ui.painter(), rect, 17.0, &resp, accent);
+    resp.clicked()
 }

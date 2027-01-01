@@ -254,6 +254,18 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
                 ui.add_space(3.0);
                 theme::label(ui, theme::faint("Tinted follows the album art."));
                 ui.add_space(10.0);
+                icon_row(
+                    ui,
+                    icons::GLOBE,
+                    accent,
+                    "Follow RustyFiles appearance",
+                    |ui| {
+                        if theme::toggle(ui, &mut cfg.follow_rustyfiles_look, accent) {
+                            changed = true;
+                        }
+                    },
+                );
+                ui.add_space(10.0);
                 // v19 accent picker (back by request): swatches
                 // override the style accent on every style.
                 theme::label(ui, theme::body("Accent color"));

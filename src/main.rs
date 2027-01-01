@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod addon;
 mod app;
 mod arabic;
 mod config;
@@ -33,6 +34,11 @@ fn app_icon() -> egui::IconData {
 fn main() -> eframe::Result {
     log::init();
     log::install_panic_hook();
+    let launch = addon::parse_args(std::env::args().skip(1));
+    if launch.uninstall {
+        addon::run_uninstall();
+        return Ok(());
+    }
     log::info(&format!("Brim {} starting", env!("CARGO_PKG_VERSION")));
     if win::already_running() {
         log::info("another instance is already running; exiting");

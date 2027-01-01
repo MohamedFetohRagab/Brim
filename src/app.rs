@@ -311,6 +311,23 @@ impl NotchApp {
     }
 
     fn accent(&self) -> egui::Color32 {
+        // RustyFiles add-on: follow look.json (theme + accent)
+        // by default; Settings toggle / explicit accent override.
+        if self.cfg.follow_rustyfiles_look {
+            if let Some(look) = crate::addon::current_look() {
+                theme::set_style(if look.theme == "light" {
+                    "light"
+                } else {
+                    "classic"
+                });
+                if !self.cfg.accent_explicit {
+                    let a = look.accent;
+                    return egui::Color32::from_rgb(a[0], a[1], a[2]);
+                }
+                let a = self.cfg.accent;
+                return egui::Color32::from_rgb(a[0], a[1], a[2]);
+            }
+        }
         theme::set_style(&self.cfg.style);
         // v19: a user-picked accent wins over the style accent,
         // on every style; untouched installs keep style accents.
@@ -1910,7 +1927,9 @@ impl NotchApp {
         if !pages.contains(&self.page) {
             self.page = pages[0];
         }
-        let content_h = (ui.available_height() - theme::NAV_H).max(70.0);
+        // Clear gap above the bottom nav: page content (notes
+        // editor included) always ends before the nav area.
+        let content_h = (ui.available_height() - theme::NAV_H - 14.0).max(70.0);
         // Page transition: fade + slide up on switch.
         let t = (self.page_changed_at.elapsed().as_secs_f32() / 0.22).min(1.0);
         let ease_t = 1.0 - (1.0 - t).powi(3);

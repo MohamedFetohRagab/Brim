@@ -99,6 +99,10 @@ pub struct Config {
     pub auto_hide_delay_secs: f32,
     /// "windows" (follow Windows time format, default), "12h", "24h".
     pub clock_format: String,
+    /// RustyFiles add-on: follow look.json appearance by
+    /// default; user can turn it off here (override).
+    #[serde(default = "default_true")]
+    pub follow_rustyfiles_look: bool,
 }
 
 fn default_true() -> bool {
@@ -160,6 +164,7 @@ impl Default for Config {
             auto_hide_explicit: false,
             auto_hide_delay_secs: 5.0,
             clock_format: "windows".to_string(),
+            follow_rustyfiles_look: true,
         }
     }
 }
