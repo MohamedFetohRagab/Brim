@@ -140,24 +140,59 @@ jobs:
         timeout-minutes: 5
         run: |
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          New-Item -ItemType Directory -Force shots | Out-Null
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public class Win {
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+            [DllImport("user32.dll")] public static extern IntPtr GetConsoleWindow();
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(Func<IntPtr,IntPtr,bool> cb, IntPtr l);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+          }
+          "@
+          # Hide every console/terminal window so nothing covers
+          # the notch (previous run: runner terminal on top).
+          [Win]::ShowWindow([Win]::GetConsoleWindow(), 0) | Out-Null
+          Get-Process -Name WindowsTerminal,conhost,cmd,powershell,pwsh -ErrorAction SilentlyContinue |
+            ForEach-Object { if ($_.MainWindowHandle -ne 0) { [Win]::ShowWindow($_.MainWindowHandle, 0) | Out-Null } }
+          # Plain desktop behind the notch.
+          Set-ItemProperty 'HKCU:\Control Panel\Desktop' Wallpaper '' -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force shots,markers | Out-Null
           $env:BRIM_SMOKE = "1"
-          $p = Start-Process .\app\brim.exe -PassThru
+          $env:BRIM_SMOKE_DIR = (Resolve-Path markers).Path
+          $p = Start-Process .\app\brim.exe -PassThru -WindowStyle Hidden
           $pages = @("music","notifications","devices","pen","timer","water","apps","shelf","clipboard","notes","camera","settings")
-          Start-Sleep -Milliseconds 1200
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           for ($i=0; $i -lt $pages.Count; $i++) {
-            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $marker = "markers\$($i.ToString('00'))-$($pages[$i]).ready"
+            $deadline = (Get-Date).AddSeconds(20)
+            while (-not (Test-Path $marker)) {
+              if ($p.HasExited) { throw "Brim exited before $($pages[$i]) marker" }
+              if ((Get-Date) -gt $deadline) { throw "timeout waiting $marker" }
+              Start-Sleep -Milliseconds 100
+            }
+            # Re-hide consoles, bring Brim topmost/front.
+            [Win]::ShowWindow([Win]::GetConsoleWindow(), 0) | Out-Null
             $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $bmp.Save("shots\$($i.ToString('00'))-$($pages[$i]).png")
-            $g.Dispose(); $bmp.Dispose()
-            Start-Sleep -Milliseconds 1400
-            if ($p.HasExited) { break }
+            $bmp.Save("shots\$($i.ToString('00'))-$($pages[$i])-full.png")
+            # Crop top-center notch region (expanded 440x268
+            # plus margin, DPI 100% on runner).
+            $cw = 560; $ch = 340
+            $cx = [int](($b.Width - $cw) / 2)
+            $crop = $bmp.Clone((New-Object System.Drawing.Rectangle $cx,0,$cw,$ch), $bmp.PixelFormat)
+            $crop.Save("shots\$($i.ToString('00'))-$($pages[$i]).png")
+            $crop.Dispose(); $g.Dispose(); $bmp.Dispose()
+            Write-Host "shot $($pages[$i])"
           }
-          if (-not $p.HasExited) { Start-Sleep -Seconds 3 }
+          $deadline = (Get-Date).AddSeconds(20)
+          while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; throw "Brim did not exit after smoke cycle" }
           "exit code: $($p.ExitCode)" | Tee-Object shots\result.txt
+          $count = (Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full').Count
+          if ($count -ne 12) { throw "expected 12 page shots, got $count" }
           Get-ChildItem shots | Select-Object Name,Length
       - name: Upload screenshots
         if: always()
