@@ -1178,19 +1178,13 @@ impl eframe::App for NotchApp {
         // for every page (Settings sliders). Fit-content applies
         // to the NAV BUTTON only (active pill hugs icon+label),
         // not to the page/notch — v8 misunderstood this.
-        let (page_w, page_h) = if editor_open {
-            // Notes editor needs room for form + picker inside
-            // the notch page (never a floating box).
-            (
-                self.cfg.expanded_width.clamp(520.0, 560.0),
-                self.cfg.expanded_height.clamp(368.0, 400.0),
-            )
-        } else {
-            (
-                self.cfg.expanded_width.clamp(360.0, 560.0),
-                self.cfg.expanded_height.clamp(200.0, 400.0),
-            )
-        };
+        // Notes editor must NOT enlarge the notch (user,
+        // 1 Jan 2027): it is compressed to fit exactly the
+        // normal expanded size, whatever page is open.
+        let (page_w, page_h) = (
+            self.cfg.expanded_width.clamp(360.0, 560.0),
+            self.cfg.expanded_height.clamp(200.0, 400.0),
+        );
         let (target_w, target_h, target_r) = if self.expanded {
             (page_w, page_h, theme::RADIUS_EXPANDED)
         } else if peek_active {
@@ -1293,16 +1287,7 @@ impl eframe::App for NotchApp {
         // other apps, so the fixed window ate them all.
         {
             let ppp = ctx.pixels_per_point();
-            // Editor panel (top-center, 540x372) joins the hit
-            // rect while open so its fields receive clicks.
-            let hit_rect = if editor_open {
-                pill_rect.union(egui::Rect::from_min_size(
-                    egui::pos2((theme::WIN_W - 540.0) / 2.0, 6.0),
-                    egui::vec2(540.0, 372.0),
-                ))
-            } else {
-                pill_rect
-            };
+            let hit_rect = pill_rect;
             let l = (hit_rect.min.x * ppp).floor() as i32;
             let t = (hit_rect.min.y * ppp).floor() as i32;
             let r = (hit_rect.max.x * ppp).ceil() as i32;

@@ -601,14 +601,37 @@ pub fn button_selected(
     width: f32,
     selected: bool,
 ) -> bool {
-    let font = egui::FontId::proportional(13.0);
+    button_selected_h(ui, label, variant, accent, width, selected, 32.0)
+}
+
+pub fn button_h(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: Btn,
+    accent: egui::Color32,
+    width: f32,
+    height: f32,
+) -> bool {
+    button_selected_h(ui, label, variant, accent, width, false, height)
+}
+
+pub fn button_selected_h(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: Btn,
+    accent: egui::Color32,
+    width: f32,
+    selected: bool,
+    height: f32,
+) -> bool {
+    let font = egui::FontId::proportional(if height < 30.0 { 12.0 } else { 13.0 });
     let text_w = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), text())
         .size()
         .x;
     let w = if width > 0.0 { width } else { text_w + 28.0 };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), egui::Sense::click());
     let resp = pointer(resp);
     let (hover, press) = interaction(ui, &resp);
     let r = rect.shrink(press * 0.6);
@@ -668,14 +691,26 @@ pub fn button_selected(
 
 /// Small chip (reminder presets): h-7 pill, selected = accent.
 pub fn chip(ui: &mut egui::Ui, label: &str, selected: bool, accent: egui::Color32) -> bool {
-    let font = egui::FontId::proportional(12.0);
+    chip_h(ui, label, selected, accent, 28.0)
+}
+
+pub fn chip_h(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    accent: egui::Color32,
+    height: f32,
+) -> bool {
+    let font = egui::FontId::proportional(if height < 26.0 { 11.0 } else { 12.0 });
     let text_w = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), text())
         .size()
         .x;
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(text_w + 22.0, 28.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(text_w + if height < 26.0 { 14.0 } else { 22.0 }, height),
+        egui::Sense::click(),
+    );
     let resp = pointer(resp);
     let (hover, press) = interaction(ui, &resp);
     let r = rect.shrink(press * 0.5);
@@ -724,14 +759,28 @@ pub fn input(
     rows: usize,
     accent: egui::Color32,
 ) -> egui::Response {
-    let height = if rows <= 1 {
+    input_h(ui, value, hint, width, rows, accent, 0.0)
+}
+
+pub fn input_h(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    rows: usize,
+    accent: egui::Color32,
+    height_override: f32,
+) -> egui::Response {
+    let height = if height_override > 0.0 {
+        height_override
+    } else if rows <= 1 {
         38.0
     } else {
         20.0 * rows as f32 + 18.0
     };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     ui.painter().rect_filled(rect, 9.0, card());
-    let inner = rect.shrink2(egui::vec2(12.0, 9.0));
+    let inner = rect.shrink2(egui::vec2(10.0, if height < 34.0 { 5.0 } else { 9.0 }));
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner)
