@@ -409,13 +409,24 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         // LEFT div: title / body / reminder presets /
-        // Save + Cancel.
+        // Save + Cancel. Explicit top-down child: a Frame
+        // inside horizontal_top inherits the left-to-right
+        // layout, which sent every component after the
+        // header off-screen to the right (blank editor,
+        // 1 Jan 2027 user report).
+        let (left_rect, _) =
+            ui.allocate_exact_size(egui::vec2(left_w, panel_h), egui::Sense::hover());
+        let mut left_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
         egui::Frame::new()
             .fill(theme::card())
             .stroke(egui::Stroke::new(1.0_f32, theme::border()))
             .corner_radius(14.0)
             .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
+            .show(&mut left_ui, |ui| {
                 ui.set_width(inner_w);
                 ui.set_height(panel_h - 16.0);
                 ui.horizontal(|ui| {
@@ -454,14 +465,14 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                         }
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 let title_resp =
-                    theme::input_h(ui, &mut editor.title, "Title", inner_w, 1, accent, 28.0);
+                    theme::input_h(ui, &mut editor.title, "Title", inner_w, 1, accent, 26.0);
                 if editor.focus_title {
                     title_resp.request_focus();
                     editor.focus_title = false;
                 }
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 theme::input_h(
                     ui,
                     &mut editor.body,
@@ -469,9 +480,9 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                     inner_w,
                     2,
                     accent,
-                    36.0,
+                    28.0,
                 );
-                ui.add_space(5.0);
+                ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     icons::ui_icon(ui, icons::BELL, 13.0, accent);
                     ui.add_space(2.0);
@@ -491,7 +502,7 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                         theme::label(ui, theme::dim(&format!("· {}", reminder_label(t))));
                     }
                 });
-                ui.add_space(3.0);
+                ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
                     for (label, mins) in [
@@ -503,7 +514,7 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                         let selected = !editor.calendar_picked
                             && editor.preset_mins == mins
                             && !(mins.is_none() && editor.keep_reminder.is_some());
-                        if theme::chip_h(ui, label, selected, accent, 22.0) {
+                        if theme::chip_h(ui, label, selected, accent, 20.0) {
                             editor.preset_mins = mins;
                             editor.keep_reminder = None;
                             editor.calendar_picked = false;
@@ -528,15 +539,15 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                 }
                 // Pin Save/Cancel to the bottom of the left div,
                 // split exactly half / half.
-                let spacer = (ui.available_height() - 28.0).max(2.0);
+                let spacer = (ui.available_height() - 26.0).max(2.0);
                 ui.add_space(spacer);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let half = (inner_w - 8.0) / 2.0;
-                    if theme::button_h(ui, "Cancel", theme::Btn::Secondary, accent, half, 28.0) {
+                    if theme::button_h(ui, "Cancel", theme::Btn::Secondary, accent, half, 26.0) {
                         close = true;
                     }
-                    if theme::button_h(ui, "Save note", theme::Btn::Primary, accent, half, 28.0) {
+                    if theme::button_h(ui, "Save note", theme::Btn::Primary, accent, half, 26.0) {
                         save = true;
                     }
                 });
@@ -698,12 +709,20 @@ fn preset_summary_ui(
 }
 
 fn picker_card(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    // Explicit top-down child, same reason as the editor's
+    // left div: never inherit a horizontal layout.
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
     egui::Frame::new()
         .fill(theme::card())
         .stroke(egui::Stroke::new(1.0_f32, theme::border()))
         .corner_radius(14.0)
         .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
+        .show(&mut child, |ui| {
             ui.set_width(width - 16.0);
             ui.set_height(height - 16.0);
             add(ui);
@@ -1021,4 +1040,67 @@ fn add_note_button(ui: &mut egui::Ui, accent: egui::Color32) -> bool {
     );
     theme::focus_ring(ui.painter(), rect, 17.0, &resp, accent);
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (1 Jan 2027, user: notes page blank,
+    /// components missing): the editor Frame inside
+    /// horizontal_top inherited left-to-right layout, so
+    /// title/body/chips/Save/calendar rendered hundreds
+    /// of px right of the notch. Every text must land
+    /// inside the 404x178 content rect, and the key
+    /// controls must exist.
+    #[test]
+    fn editor_components_inside_notch() {
+        let ctx = egui::Context::default();
+        let cfg = Config::default();
+        let mut state = NotesState {
+            notes: vec![],
+            editor: None,
+        };
+        state.open_new(&cfg);
+        let mut texts: Vec<(egui::Pos2, String)> = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(404.0, 178.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.set_max_size(egui::vec2(404.0, 178.0));
+                            super::ui(ui, &mut state, &cfg, egui::Color32::from_rgb(59, 130, 246));
+                        });
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_string())),
+                    _ => None,
+                })
+                .collect();
+        }
+        for (pos, text) in &texts {
+            assert!(
+                pos.x >= -1.0 && pos.x <= 404.0 && pos.y >= -1.0 && pos.y <= 178.0,
+                "text {text:?} outside notch at {pos:?}"
+            );
+        }
+        for want in ["New note", "Title", "Save note", "Cancel"] {
+            assert!(
+                texts.iter().any(|(_, t)| t == want),
+                "missing {want:?} in {texts:?}"
+            );
+        }
+    }
 }
