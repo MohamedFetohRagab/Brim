@@ -108,8 +108,10 @@ low memory use as the top priority.
 - **Styles** — three looks for the whole notch: Dark, Tinted,
   and Light, plus an accent-color picker and adjustable panel
   width/height. Every page except Settings can be shown or
-  hidden, and a hidden page is fully off — its peeks and
-  reminders stop too. Tinted is a warm translucent-looking
+  hidden and drag-reordered in Settings (Capsule is third
+  by default; Settings always stays last), and a hidden page
+  is fully off — its peeks and reminders stop too. Tinted
+  is a warm translucent-looking
   palette, not real backdrop blur: Windows' DWM blur
   (Mica/Acrylic) paints over the whole transparent,
   click-through window rectangle instead of just the pill, so it

@@ -450,17 +450,25 @@ const MONTHS: [&str; 12] = [
 /// Right picker, two steps in the SAME place: pick a day on
 /// the calendar -> calendar closes -> time picker appears
 /// there (user flow, 1 Jan 2027). "Change day" goes back.
+/// Editor panel geometry: left and right boxes are
+/// exactly equal width (gap between them), full height.
+fn editor_panels(available_width: f32) -> (f32, f32, f32) {
+    let gap = 10.0;
+    let panel_w = ((available_width - gap) / 2.0).max(0.0);
+    (panel_w, panel_w, gap)
+}
+
 fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color32) {
     let mut close = false;
     let mut save = false;
     let mut delete = false;
-    // NOT equal divs (user correction): left div is the
-    // wider New-note form; right div is calendar only.
-    let gap = 10.0;
-    let panel_w = (ui.available_width() * 0.42).min(168.0);
-    let left_w = ui.available_width() - panel_w - gap;
+    // Equal divs (user correction, 1 Jan 2027): the
+    // Reminder-set / calendar / time box on the right is
+    // exactly the same size as the form box on the left,
+    // so nothing jumps when a preset is chosen.
+    let (left_w, panel_w, gap) = editor_panels(ui.available_width());
     let panel_h = ui.available_height();
-    let inner_w = left_w - 16.0;
+    let inner_w = left_w - 14.0;
     let editor = state.editor.as_mut().unwrap();
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -481,10 +489,10 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
             .fill(theme::card())
             .stroke(egui::Stroke::new(1.0_f32, theme::border()))
             .corner_radius(14.0)
-            .inner_margin(egui::Margin::same(8))
+            .inner_margin(egui::Margin::symmetric(7, 6))
             .show(&mut left_ui, |ui| {
                 ui.set_width(inner_w);
-                ui.set_height(panel_h - 16.0);
+                ui.set_height(panel_h - 12.0);
                 ui.horizontal(|ui| {
                     theme::label(
                         ui,
@@ -523,7 +531,7 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                 });
                 ui.add_space(2.0);
                 let title_resp =
-                    theme::input_h(ui, &mut editor.title, "Title", inner_w, 1, accent, 26.0);
+                    theme::input_h(ui, &mut editor.title, "Title", inner_w, 1, accent, 25.0);
                 if editor.focus_title {
                     title_resp.request_focus();
                     editor.focus_title = false;
@@ -536,7 +544,7 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                     inner_w,
                     2,
                     accent,
-                    28.0,
+                    26.0,
                 );
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
@@ -560,7 +568,7 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                 });
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (label, mins) in [
                         ("None", None),
                         ("15m", Some(15)),
@@ -608,7 +616,8 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                     }
                 });
             });
-        // RIGHT div: same size. Calendar -> time wheel, or
+        // RIGHT div: exactly the left div's size. Calendar
+        // -> time wheel, or
         // the preset summary when a preset was chosen.
         ui.vertical(|ui| {
             ui.set_width(panel_w);
@@ -740,11 +749,6 @@ fn preset_summary_ui(
                     hh,
                     mm
                 )),
-            );
-            ui.add_space(8.0);
-            theme::label(
-                ui,
-                theme::faint("No calendar needed — it counts from saving."),
             );
         });
         let spacer = (ui.available_height() - 28.0).max(2.0);
@@ -1159,6 +1163,15 @@ mod tests {
                 texts.iter().any(|(_, t)| t == want),
                 "missing {want:?} in {texts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn editor_panels_are_exactly_equal() {
+        for width in [404.0, 360.0, 560.0] {
+            let (left, right, gap) = editor_panels(width);
+            assert_eq!(left, right, "width {width}");
+            assert!((left + right + gap - width).abs() < 0.01);
         }
     }
 

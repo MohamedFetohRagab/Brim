@@ -325,6 +325,7 @@ mod nav_tests {
     const ALL_PAGES: [Page; 13] = [
         Page::Music,
         Page::Notifications,
+        Page::Capsule,
         Page::Devices,
         Page::Pen,
         Page::Timer,
@@ -334,14 +335,13 @@ mod nav_tests {
         Page::Clipboard,
         Page::Notes,
         Page::Camera,
-        Page::Capsule,
         Page::Settings,
     ];
     /// Approximate 12.5px label widths (Segoe UI); the solver
     /// must fit for ANY widths, so tests also use exaggerated
     /// ones. Notifications is the widest real label.
     const LABEL_W: [f32; 13] = [
-        34.0, 82.0, 46.0, 22.0, 34.0, 36.0, 30.0, 32.0, 58.0, 34.0, 46.0, 48.0, 48.0,
+        34.0, 82.0, 48.0, 46.0, 22.0, 34.0, 36.0, 30.0, 32.0, 58.0, 34.0, 46.0, 48.0,
     ];
 
     /// Audit H12: nav fits every panel width 360..=560 with

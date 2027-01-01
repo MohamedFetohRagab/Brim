@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::icons;
+use crate::pages::Page;
 use crate::theme;
 use eframe::egui;
 
@@ -12,39 +13,15 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
             ui.set_width(ui.available_width() - 8.0);
 
             theme::label(ui, theme::section("Pages"));
+            ui.add_space(3.0);
+            theme::label(
+                ui,
+                theme::faint("Drag the grip to reorder. Settings stays last."),
+            );
             ui.add_space(7.0);
             theme::card_frame().show(ui, |ui| {
-                let rows = [
-                    (icons::MUSIC, "Music", &mut cfg.show_music),
-                    (icons::BELL, "Notifications", &mut cfg.show_notifications),
-                    (icons::HEADPHONE, "Devices", &mut cfg.show_devices),
-                    (icons::PEN, "Pen", &mut cfg.show_pen),
-                    (icons::TIMER, "Timer", &mut cfg.show_timer),
-                    (icons::DROP, "Water reminder", &mut cfg.show_water),
-                    (icons::GRID, "Shortcuts", &mut cfg.show_shortcuts),
-                    (icons::SAFE, "Shelf", &mut cfg.show_shelf),
-                    (icons::CLIPBOARD, "Clipboard", &mut cfg.show_clipboard),
-                    (icons::NOTE, "Notes", &mut cfg.show_notes),
-                    (icons::CAMERA, "Camera", &mut cfg.show_camera),
-                    (icons::BOX, "Capsule", &mut cfg.show_capsule),
-                ];
-                let last = rows.len() - 1;
-                for (i, (glyph, label, flag)) in rows.into_iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        icons::ui_icon(ui, glyph, theme::ICON_MD, accent);
-                        ui.add_space(theme::SPACE_XS);
-                        theme::label(ui, theme::body(label));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::toggle(ui, flag, accent) {
-                                changed = true;
-                            }
-                        });
-                    });
-                    if i != last {
-                        ui.add_space(7.0);
-                        ui.separator();
-                        ui.add_space(7.0);
-                    }
+                if pages_rows(ui, cfg, accent) {
+                    changed = true;
                 }
             });
             ui.add_space(theme::SPACE_MD);
@@ -617,6 +594,180 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
     changed
 }
 
+/// Settings label for a page (nav labels differ for two).
+fn page_settings_label(page: Page) -> &'static str {
+    match page {
+        Page::Water => "Water reminder",
+        Page::Shortcuts => "Shortcuts",
+        other => other.label(),
+    }
+}
+
+fn page_show_flag(cfg: &mut Config, page: Page) -> &mut bool {
+    match page {
+        Page::Music => &mut cfg.show_music,
+        Page::Notifications => &mut cfg.show_notifications,
+        Page::Devices => &mut cfg.show_devices,
+        Page::Pen => &mut cfg.show_pen,
+        Page::Timer => &mut cfg.show_timer,
+        Page::Water => &mut cfg.show_water,
+        Page::Shortcuts => &mut cfg.show_shortcuts,
+        Page::Shelf => &mut cfg.show_shelf,
+        Page::Clipboard => &mut cfg.show_clipboard,
+        Page::Notes => &mut cfg.show_notes,
+        Page::Camera => &mut cfg.show_camera,
+        Page::Capsule => &mut cfg.show_capsule,
+        // Settings is never in the reorderable list.
+        Page::Settings => &mut cfg.show_music,
+    }
+}
+
+/// Pages list with drag-and-drop reordering (1 Jan 2027).
+/// Drag starts only from the grip handle, so the show/hide
+/// toggle on the same row still just toggles. Disabled
+/// pages stay listed and reorderable. The handle is also
+/// keyboard-focusable: ArrowUp/ArrowDown move the row.
+/// Returns true when order or a toggle changed (persisted
+/// by the caller through the normal cfg_changed path).
+fn pages_rows(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
+    let mut changed = false;
+    let order = Page::normalized_order(&cfg.page_order);
+    let drag_id = egui::Id::new("brim-page-dragging");
+    let rects_id = egui::Id::new("brim-page-row-rects");
+    let mut dragging: Option<String> =
+        ui.memory(|m| m.data.get_temp::<Option<String>>(drag_id).flatten());
+    // Row rects from the previous frame decide the drop
+    // target while dragging (live reorder).
+    let prev_rects: Vec<(String, egui::Rect)> = ui
+        .memory(|m| m.data.get_temp::<Vec<(String, egui::Rect)>>(rects_id))
+        .unwrap_or_default();
+    let pointer_y = ui.input(|i| i.pointer.interact_pos().map(|pos| pos.y));
+    let mut current_rects: Vec<(String, egui::Rect)> = Vec::with_capacity(order.len());
+    let row_w = ui.available_width();
+    let last = order.len() - 1;
+    for (i, page) in order.into_iter().enumerate() {
+        let id = page.id().to_string();
+        let is_dragging = dragging.as_deref() == Some(id.as_str());
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(row_w, 30.0), egui::Sense::hover());
+        current_rects.push((id.clone(), row_rect));
+        if is_dragging {
+            ui.painter()
+                .rect_filled(row_rect, 10.0, accent.gamma_multiply(0.18));
+            ui.painter().rect_stroke(
+                row_rect,
+                10.0,
+                egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.65)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row_ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
+        // Grip handle: the only drag source on the row.
+        let (grip_rect, grip) =
+            row_ui.allocate_exact_size(egui::vec2(24.0, 30.0), egui::Sense::click_and_drag());
+        let grip = grip.on_hover_cursor(if is_dragging {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+        let grip_color = if is_dragging || grip.hovered() || grip.has_focus() {
+            accent
+        } else {
+            theme::text_faint()
+        };
+        for dx in [-3.5_f32, 3.5] {
+            for dy in [-7.0_f32, 0.0, 7.0] {
+                row_ui.painter().circle_filled(
+                    grip_rect.center() + egui::vec2(dx, dy),
+                    1.7,
+                    grip_color,
+                );
+            }
+        }
+        theme::focus_ring(row_ui.painter(), grip_rect, 8.0, &grip, accent);
+        let grip_name = format!("Reorder {}", page_settings_label(page));
+        grip.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, grip_name.clone())
+        });
+        if grip.drag_started() {
+            dragging = Some(id.clone());
+        }
+        if grip.drag_stopped() && is_dragging {
+            dragging = None;
+        }
+        // Keyboard reorder while the handle is focused.
+        if grip.has_focus() {
+            let (up, down) = row_ui.input(|input| {
+                (
+                    input.key_pressed(egui::Key::ArrowUp),
+                    input.key_pressed(egui::Key::ArrowDown),
+                )
+            });
+            if up && i > 0 {
+                let mut ids: Vec<String> = Page::normalized_order(&cfg.page_order)
+                    .iter()
+                    .map(|p| p.id().to_string())
+                    .collect();
+                if crate::pages::move_in_order(&mut ids, &id, i - 1) {
+                    cfg.page_order = ids;
+                    changed = true;
+                }
+            }
+            if down && i < last {
+                let mut ids: Vec<String> = Page::normalized_order(&cfg.page_order)
+                    .iter()
+                    .map(|p| p.id().to_string())
+                    .collect();
+                if crate::pages::move_in_order(&mut ids, &id, i + 1) {
+                    cfg.page_order = ids;
+                    changed = true;
+                }
+            }
+        }
+        // Live reorder: pointer y over previous-frame rows.
+        if is_dragging && grip.dragged() {
+            if let Some(y) = pointer_y {
+                if !prev_rects.is_empty() {
+                    let target = prev_rects
+                        .iter()
+                        .filter(|(_, rect)| y > rect.center().y)
+                        .count()
+                        .min(last);
+                    let mut ids: Vec<String> = Page::normalized_order(&cfg.page_order)
+                        .iter()
+                        .map(|p| p.id().to_string())
+                        .collect();
+                    if crate::pages::move_in_order(&mut ids, &id, target) {
+                        cfg.page_order = ids;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        icons::ui_icon(&mut row_ui, page.icon(), theme::ICON_MD, accent);
+        theme::label(&mut row_ui, theme::body(page_settings_label(page)));
+        row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::toggle(ui, page_show_flag(cfg, page), accent) {
+                changed = true;
+            }
+        });
+        if i != last {
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+        }
+    }
+    ui.memory_mut(|m| {
+        m.data.insert_temp(drag_id, dragging);
+        m.data.insert_temp(rects_id, current_rects);
+    });
+    changed
+}
+
 fn slider_row(
     ui: &mut egui::Ui,
     accent: egui::Color32,
@@ -746,4 +897,59 @@ fn choice_row_i64(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pages rows render in persisted order (Capsule third
+    /// by default), disabled pages included.
+    #[test]
+    fn pages_rows_render_in_order_with_disabled() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config {
+            show_capsule: false,
+            ..Default::default()
+        };
+        let accent = egui::Color32::from_rgb(56, 189, 248);
+        let mut texts: Vec<(f32, String)> = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(404.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.set_max_size(egui::vec2(404.0, 600.0));
+                            let _ = pages_rows(ui, &mut cfg, accent);
+                        });
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some((t.pos.y, t.galley.text().to_string())),
+                    _ => None,
+                })
+                .collect();
+        }
+        let y_of = |name: &str| {
+            texts
+                .iter()
+                .find(|(_, t)| t == name)
+                .map(|(y, _)| *y)
+                .unwrap_or_else(|| panic!("missing {name} in {texts:?}"))
+        };
+        assert!(y_of("Music") < y_of("Notifications"));
+        assert!(y_of("Notifications") < y_of("Capsule"));
+        assert!(y_of("Capsule") < y_of("Devices"));
+    }
 }

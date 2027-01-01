@@ -5,6 +5,14 @@ iteratively on a real Windows machine.
 
 ## Unreleased
 
+- Pages can be drag-reordered in Settings (grip handle or
+  ArrowUp/ArrowDown when focused); Capsule is third by
+  default and Settings always stays last. Capsule create:
+  compact Chrome consent that no longer pushes the list
+  below the nav, much smaller inclusion toggles. Notes:
+  equal editor boxes, no "no calendar needed" text, new
+  notebook-and-pen icon.
+
 - Clipboard privacy: content marked do-not-store by other apps
   (password managers' opt-out formats) is never captured;
   captured history expires after a retention window (24 h /

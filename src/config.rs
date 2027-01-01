@@ -26,6 +26,12 @@ pub struct Config {
     pub show_camera: bool,
     #[serde(default = "default_true")]
     pub show_capsule: bool,
+    /// Nav page order (reorderable pages only; Settings is
+    /// always last). Existing configs without this field
+    /// get the default order, Capsule third. Normalized in
+    /// `clamp` (dedupe / unknown dropped / missing appended).
+    #[serde(default = "default_page_order")]
+    pub page_order: Vec<String>,
     /// Capsule Chrome CDP integration consent. Default OFF:
     /// Brim only reads DevToolsActivePort / talks to local
     /// CDP after the user enables it in the Capsule page.
@@ -121,6 +127,9 @@ pub struct Config {
 fn default_true() -> bool {
     true
 }
+fn default_page_order() -> Vec<String> {
+    crate::pages::Page::default_order_ids()
+}
 fn default_clipboard_retention_days() -> u32 {
     crate::state::CLIP_RETENTION_DEFAULT_DAYS
 }
@@ -160,6 +169,7 @@ impl Default for Config {
             show_notes: true,
             show_camera: true,
             show_capsule: true,
+            page_order: default_page_order(),
             capsule_chrome_cdp: false,
             camera_folder: String::new(),
             camera_mirror: true,
@@ -467,6 +477,10 @@ impl Config {
         self.notes_sort = self.notes_sort.min(2);
         self.clipboard_retention_days =
             crate::state::clip_retention_normalized(self.clipboard_retention_days);
+        self.page_order = crate::pages::Page::normalized_order(&self.page_order)
+            .iter()
+            .map(|page| page.id().to_string())
+            .collect();
         self.notes_default_reminder_mins = match self.notes_default_reminder_mins {
             15 | 60 | 180 | 1440 => self.notes_default_reminder_mins,
             _ => 0,
@@ -847,6 +861,37 @@ mod tests {
         let text = serde_json::to_string_pretty(&cfg).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(back.style, "glass");
+    }
+    #[test]
+    fn page_order_defaults_capsule_third_and_roundtrips() {
+        // Existing config without the field: Capsule third.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.page_order[2], "capsule");
+        assert_eq!(old.page_order.len(), 12);
+        // Custom order persists through save/load JSON.
+        let mut cfg = Config::default();
+        crate::pages::move_in_order(&mut cfg.page_order, "notes", 0);
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.page_order, cfg.page_order);
+        assert_eq!(back.page_order[0], "notes");
+    }
+    #[test]
+    fn page_order_clamp_normalizes() {
+        let mut cfg = Config {
+            page_order: vec![
+                "camera".into(),
+                "camera".into(),
+                "bogus".into(),
+                "settings".into(),
+            ],
+            ..Default::default()
+        };
+        cfg.clamp();
+        assert_eq!(cfg.page_order.len(), 12);
+        assert_eq!(cfg.page_order[0], "camera");
+        assert_eq!(cfg.page_order[1], "music");
+        assert!(!cfg.page_order.iter().any(|id| id == "settings"));
     }
     #[test]
     fn pen_state_defaults_and_roundtrip() {

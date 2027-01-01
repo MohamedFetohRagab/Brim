@@ -934,22 +934,36 @@ pub const PIN: &[&[(f32, f32)]] = &[
     &[(12.0, 17.0), (12.0, 22.0)],
 ];
 
-/// Note: Lucide "notebook-text" simplified (Quick Notes).
+/// Note (icon B, user-approved 1 Jan 2027): notebook with
+/// spine + lines and a diagonal pen at the lower right.
+/// Raster mask in icon_masks.rs is the primary rendering;
+/// this polyline is the fallback and must match it.
 pub const NOTE: &[&[(f32, f32)]] = &[
     &[
-        (17.0, 3.0),
-        (7.0, 3.0),
-        (5.0, 5.0),
-        (5.0, 19.0),
-        (7.0, 21.0),
-        (17.0, 21.0),
-        (19.0, 19.0),
-        (19.0, 5.0),
-        (17.0, 3.0),
+        (13.5, 3.0),
+        (5.0, 3.0),
+        (3.0, 5.0),
+        (3.0, 19.0),
+        (5.0, 21.0),
+        (13.5, 21.0),
+        (15.5, 19.0),
+        (15.5, 5.0),
+        (13.5, 3.0),
     ],
-    &[(9.0, 3.0), (9.0, 21.0)],
-    &[(12.0, 8.5), (16.0, 8.5)],
-    &[(12.0, 12.5), (16.0, 12.5)],
+    &[(6.5, 3.0), (6.5, 21.0)],
+    &[(9.5, 8.0), (13.2, 8.0)],
+    &[(9.5, 12.0), (13.2, 12.0)],
+    &[(9.5, 16.0), (13.2, 16.0)],
+    // Pen outline: tip -> upper edge -> cap -> lower edge.
+    &[
+        (14.8, 21.3),
+        (16.2, 18.2),
+        (20.4, 11.0),
+        (22.2, 12.6),
+        (18.0, 19.8),
+        (14.8, 21.3),
+    ],
+    &[(19.2, 12.8), (21.0, 14.4)],
 ];
 
 /// Camera/video/folder/square: Lucide outline (Camera page).

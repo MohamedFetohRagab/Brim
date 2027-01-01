@@ -504,145 +504,149 @@ fn create(
             theme::faint(&format!("{} of {} included", total - excluded_apps, total)),
         );
     });
-    ui.add_space(5.0);
-    if state.chrome_partial {
-        ui.horizontal(|ui| {
-            theme::label(
-                ui,
-                theme::faint("Chrome tabs unavailable — window only (partial)."),
-            );
-            if !cfg.capsule_chrome_cdp
-                && theme::button_h(ui, "Enable…", theme::Btn::Ghost, accent, 0.0, 22.0)
-            {
-                state.show_consent = true;
-            }
-        });
-        ui.add_space(4.0);
-    }
+    ui.add_space(4.0);
     if state.show_consent {
-        theme::card_frame().show(ui, |ui| {
-            theme::label(ui, theme::body("Chrome integration"));
-            theme::label(
-                ui,
-                theme::faint(
-                    "Brim reads tab titles/URLs locally via Chrome's debugging \
-                     interface, only if Chrome already exposes it. No extension, \
-                     no passwords or cookies, nothing leaves this PC. URLs are \
-                     saved in the capsule on this device.",
-                ),
-            );
-            ui.horizontal(|ui| {
-                if theme::button_h(
-                    ui,
-                    "Enable integration",
-                    theme::Btn::Primary,
-                    accent,
-                    0.0,
-                    26.0,
-                ) {
-                    cfg.capsule_chrome_cdp = true;
-                    cfg_changed = true;
-                    state.show_consent = false;
-                    let update = state.update_id.clone();
-                    state.start_capture(true, update);
-                }
-                if theme::button_h(ui, "Cancel", theme::Btn::Secondary, accent, 0.0, 26.0) {
-                    state.show_consent = false;
-                }
-            });
-        });
-        ui.add_space(5.0);
-    }
-    let list_h = (ui.available_height() - 42.0).max(40.0);
-    egui::ScrollArea::vertical()
-        .max_height(list_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_width(width - 8.0);
-            for app in &draft.apps {
-                let key = format!("app:{}", app.id);
-                let mut included = !state.excluded.contains(&key);
+        // Compact consent (1 Jan 2027): the old tall card
+        // pushed the app list below the nav. While consent
+        // is open it REPLACES the list (one summary line
+        // below), so header + name + card + Cancel/Save
+        // always fit the 404x178 content with a clear gap.
+        egui::Frame::new()
+            .fill(theme::card())
+            .stroke(egui::Stroke::new(1.0_f32, theme::border()))
+            .corner_radius(14.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if theme::toggle_named(ui, &mut included, accent, &app.app_name) {
-                        if included {
-                            state.excluded.remove(&key);
-                        } else {
-                            state.excluded.insert(key.clone());
+                    ui.vertical(|ui| {
+                        ui.set_width(width - 132.0);
+                        theme::label(ui, theme::body("Chrome integration"));
+                        theme::label(ui, theme::faint("Tab titles/URLs, read locally only."));
+                        theme::label(ui, theme::faint("No extension, passwords, or cookies."));
+                    });
+                    ui.vertical(|ui| {
+                        if theme::button_h(ui, "Enable", theme::Btn::Primary, accent, 84.0, 24.0) {
+                            cfg.capsule_chrome_cdp = true;
+                            cfg_changed = true;
+                            state.show_consent = false;
+                            let update = state.update_id.clone();
+                            state.start_capture(true, update);
                         }
-                    }
-                    theme::label(ui, theme::body(&app.app_name));
-                    theme::label(
-                        ui,
-                        theme::faint(&format!("{} window(s)", app.windows.len())),
-                    );
+                        if theme::button_h(ui, "Cancel", theme::Btn::Secondary, accent, 84.0, 22.0)
+                        {
+                            state.show_consent = false;
+                        }
+                    });
                 });
-                if included {
-                    for (i, w) in app.windows.iter().enumerate() {
-                        let wkey = format!("win:{}:{i}", app.id);
-                        let mut inc = !state.excluded.contains(&wkey);
-                        ui.horizontal(|ui| {
-                            ui.add_space(18.0);
-                            if theme::toggle_named(ui, &mut inc, accent, &w.title) {
-                                if inc {
-                                    state.excluded.remove(&wkey);
-                                } else {
-                                    state.excluded.insert(wkey.clone());
-                                }
-                            }
-                            theme::one_line(ui, theme::dim(&w.title), width - 90.0);
-                        });
-                    }
-                    for f in &app.files {
-                        let fkey = format!("file:{}", f.path);
-                        let mut inc = !state.excluded.contains(&fkey);
-                        ui.horizontal(|ui| {
-                            ui.add_space(18.0);
-                            if theme::toggle_named(ui, &mut inc, accent, &f.name) {
-                                if inc {
-                                    state.excluded.remove(&fkey);
-                                } else {
-                                    state.excluded.insert(fkey.clone());
-                                }
-                            }
-                            icons::ui_icon(ui, icons::FOLDER, 13.0, accent);
-                            theme::one_line(ui, theme::dim(&f.name), width - 110.0);
-                        });
-                    }
-                }
-            }
-            for session in &draft.browser_sessions {
-                ui.horizontal(|ui| {
-                    icons::ui_icon(ui, icons::GLOBE, 15.0, accent);
-                    ui.add_space(4.0);
-                    theme::label(ui, theme::body(&session.browser));
-                    theme::label(ui, theme::faint(&format!("{} tab(s)", session.tab_count())));
-                });
-                for w in &session.windows {
-                    for t in &w.tabs {
-                        let tkey = format!("tab:{}", t.url);
-                        let mut inc = !state.excluded.contains(&tkey);
-                        ui.horizontal(|ui| {
-                            ui.add_space(18.0);
-                            if theme::toggle_named(ui, &mut inc, accent, &t.title) {
-                                if inc {
-                                    state.excluded.remove(&tkey);
-                                } else {
-                                    state.excluded.insert(tkey.clone());
-                                }
-                            }
-                            theme::one_line(ui, theme::dim(&t.title), width - 90.0);
-                        });
-                    }
-                }
-            }
-            if draft.apps.is_empty() && draft.browser_sessions.is_empty() {
+            });
+        ui.add_space(5.0);
+        theme::label(ui, theme::faint("Your app list returns after you choose."));
+    } else {
+        if state.chrome_partial {
+            ui.horizontal(|ui| {
                 theme::label(
                     ui,
-                    theme::dim("No app windows found. Open some apps and try again."),
+                    theme::faint("Chrome tabs unavailable — window only (partial)."),
                 );
-            }
-        });
-    ui.add_space(6.0);
+                if !cfg.capsule_chrome_cdp
+                    && theme::button_h(ui, "Enable…", theme::Btn::Ghost, accent, 0.0, 22.0)
+                {
+                    state.show_consent = true;
+                }
+            });
+            ui.add_space(4.0);
+        }
+        let list_h = (ui.available_height() - 34.0).max(0.0);
+        egui::ScrollArea::vertical()
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(width - 8.0);
+                for app in &draft.apps {
+                    let key = format!("app:{}", app.id);
+                    let mut included = !state.excluded.contains(&key);
+                    ui.horizontal(|ui| {
+                        if theme::toggle_small_named(ui, &mut included, accent, &app.app_name) {
+                            if included {
+                                state.excluded.remove(&key);
+                            } else {
+                                state.excluded.insert(key.clone());
+                            }
+                        }
+                        theme::label(ui, theme::body(&app.app_name));
+                        theme::label(
+                            ui,
+                            theme::faint(&format!("{} window(s)", app.windows.len())),
+                        );
+                    });
+                    if included {
+                        for (i, w) in app.windows.iter().enumerate() {
+                            let wkey = format!("win:{}:{i}", app.id);
+                            let mut inc = !state.excluded.contains(&wkey);
+                            ui.horizontal(|ui| {
+                                ui.add_space(18.0);
+                                if theme::toggle_small_named(ui, &mut inc, accent, &w.title) {
+                                    if inc {
+                                        state.excluded.remove(&wkey);
+                                    } else {
+                                        state.excluded.insert(wkey.clone());
+                                    }
+                                }
+                                theme::one_line(ui, theme::dim(&w.title), width - 90.0);
+                            });
+                        }
+                        for f in &app.files {
+                            let fkey = format!("file:{}", f.path);
+                            let mut inc = !state.excluded.contains(&fkey);
+                            ui.horizontal(|ui| {
+                                ui.add_space(18.0);
+                                if theme::toggle_small_named(ui, &mut inc, accent, &f.name) {
+                                    if inc {
+                                        state.excluded.remove(&fkey);
+                                    } else {
+                                        state.excluded.insert(fkey.clone());
+                                    }
+                                }
+                                icons::ui_icon(ui, icons::FOLDER, 13.0, accent);
+                                theme::one_line(ui, theme::dim(&f.name), width - 110.0);
+                            });
+                        }
+                    }
+                }
+                for session in &draft.browser_sessions {
+                    ui.horizontal(|ui| {
+                        icons::ui_icon(ui, icons::GLOBE, 15.0, accent);
+                        ui.add_space(4.0);
+                        theme::label(ui, theme::body(&session.browser));
+                        theme::label(ui, theme::faint(&format!("{} tab(s)", session.tab_count())));
+                    });
+                    for w in &session.windows {
+                        for t in &w.tabs {
+                            let tkey = format!("tab:{}", t.url);
+                            let mut inc = !state.excluded.contains(&tkey);
+                            ui.horizontal(|ui| {
+                                ui.add_space(18.0);
+                                if theme::toggle_small_named(ui, &mut inc, accent, &t.title) {
+                                    if inc {
+                                        state.excluded.remove(&tkey);
+                                    } else {
+                                        state.excluded.insert(tkey.clone());
+                                    }
+                                }
+                                theme::one_line(ui, theme::dim(&t.title), width - 90.0);
+                            });
+                        }
+                    }
+                }
+                if draft.apps.is_empty() && draft.browser_sessions.is_empty() {
+                    theme::label(
+                        ui,
+                        theme::dim("No app windows found. Open some apps and try again."),
+                    );
+                }
+            });
+    }
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
         let half = (width - 8.0) / 2.0;
         if theme::button_h(ui, "Cancel", theme::Btn::Secondary, accent, half, 28.0) {
@@ -728,7 +732,7 @@ fn restore_config(
                 for app in &capsule.apps {
                     let mut inc = state.selected_apps.contains(&app.id);
                     ui.horizontal(|ui| {
-                        if theme::toggle_named(ui, &mut inc, accent, &app.app_name) {
+                        if theme::toggle_small_named(ui, &mut inc, accent, &app.app_name) {
                             if inc {
                                 state.selected_apps.insert(app.id.clone());
                             } else {
@@ -962,6 +966,63 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Regression (1 Jan 2027): opening Chrome consent
+    /// pushed the app list below the nav. With consent
+    /// open at exact 404x178, every text must stay inside
+    /// and Enable/Cancel/Save must all be present.
+    #[test]
+    fn capsule_consent_open_fits_notch() {
+        let ctx = egui::Context::default();
+        let mut state = sample_state();
+        state.view = View::Create;
+        state.draft = state.store.capsules.first().cloned();
+        state.draft_name = "My Capsule".into();
+        state.chrome_partial = true;
+        state.show_consent = true;
+        let mut cfg = Config::default();
+        let accent = egui::Color32::from_rgb(56, 189, 248);
+        let mut texts: Vec<(egui::Pos2, String)> = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(404.0, 178.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.set_max_size(egui::vec2(404.0, 178.0));
+                            let _ = super::ui(ui, &mut state, &mut cfg, accent);
+                        });
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_string())),
+                    _ => None,
+                })
+                .collect();
+        }
+        for (pos, text) in &texts {
+            assert!(
+                pos.x >= -1.0 && pos.x <= 404.0 && pos.y >= -1.0 && pos.y <= 178.0,
+                "text {text:?} outside notch at {pos:?}"
+            );
+        }
+        for want in ["Chrome integration", "Enable", "Cancel", "Save capsule"] {
+            assert!(
+                texts.iter().any(|(_, t)| t == want),
+                "missing {want:?} in {texts:?}"
+            );
         }
     }
 

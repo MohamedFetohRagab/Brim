@@ -467,7 +467,29 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool, accent: egui::Color32) -> bool {
 /// callers get the generic name until they pass their row
 /// label through here.
 pub fn toggle_named(ui: &mut egui::Ui, on: &mut bool, accent: egui::Color32, name: &str) -> bool {
-    let size = egui::vec2(40.0, 23.0);
+    toggle_sized(ui, on, accent, name, egui::vec2(40.0, 23.0))
+}
+
+/// Small toggle (28x16) for dense inclusion lists
+/// (Capsule create/restore rows, 1 Jan 2027: the normal
+/// 40x23 switch was far too big there). Same accessible
+/// name/state as the normal toggle; Settings keeps 40x23.
+pub fn toggle_small_named(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    accent: egui::Color32,
+    name: &str,
+) -> bool {
+    toggle_sized(ui, on, accent, name, egui::vec2(28.0, 16.0))
+}
+
+fn toggle_sized(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    accent: egui::Color32,
+    name: &str,
+    size: egui::Vec2,
+) -> bool {
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let resp = if enabled { pointer(resp) } else { resp };
@@ -485,22 +507,23 @@ pub fn toggle_named(ui: &mut egui::Ui, on: &mut bool, accent: egui::Color32, nam
     if !enabled {
         track = track.gamma_multiply(0.45);
     }
-    ui.painter().rect_filled(rect, 11.5, track);
+    let radius = size.y / 2.0;
+    ui.painter().rect_filled(rect, radius, track);
     if hover > 0.01 && enabled {
         ui.painter().rect_filled(
             rect,
-            11.5,
+            radius,
             egui::Color32::from_white_alpha((16.0 * hover) as u8),
         );
     }
     ui.painter().rect_stroke(
         rect,
-        11.5,
+        radius,
         egui::Stroke::new(BORDER_W_THIN, border()),
         egui::StrokeKind::Inside,
     );
-    let knob_x = egui::lerp((rect.min.x + 11.5)..=(rect.max.x - 11.5), t);
-    let knob_r = 9.0 - press * 0.7;
+    let knob_x = egui::lerp((rect.min.x + radius)..=(rect.max.x - radius), t);
+    let knob_r = (radius - 2.5) - press * 0.7;
     ui.painter().circle_filled(
         egui::pos2(knob_x, rect.center().y + 1.0),
         knob_r,
@@ -515,7 +538,7 @@ pub fn toggle_named(ui: &mut egui::Ui, on: &mut bool, accent: egui::Color32, nam
             egui::Color32::from_white_alpha(150)
         },
     );
-    focus_ring(ui.painter(), rect, 11.5, &resp, accent);
+    focus_ring(ui.painter(), rect, radius, &resp, accent);
     let is_on = *on;
     let name = name.to_owned();
     resp.widget_info(|| {

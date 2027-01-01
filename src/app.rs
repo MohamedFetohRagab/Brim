@@ -462,43 +462,26 @@ impl NotchApp {
     }
 
     fn visible_pages(&self) -> Vec<Page> {
-        let mut v = Vec::new();
-        if self.cfg.show_music {
-            v.push(Page::Music);
-        }
-        if self.cfg.show_notifications {
-            v.push(Page::Notifications);
-        }
-        if self.cfg.show_devices {
-            v.push(Page::Devices);
-        }
-        if self.cfg.show_pen {
-            v.push(Page::Pen);
-        }
-        if self.cfg.show_timer {
-            v.push(Page::Timer);
-        }
-        if self.cfg.show_water {
-            v.push(Page::Water);
-        }
-        if self.cfg.show_shortcuts {
-            v.push(Page::Shortcuts);
-        }
-        if self.cfg.show_shelf {
-            v.push(Page::Shelf);
-        }
-        if self.cfg.show_clipboard {
-            v.push(Page::Clipboard);
-        }
-        if self.cfg.show_notes {
-            v.push(Page::Notes);
-        }
-        if self.cfg.show_camera {
-            v.push(Page::Camera);
-        }
-        if self.cfg.show_capsule {
-            v.push(Page::Capsule);
-        }
+        // User order (Settings -> Pages drag-and-drop),
+        // filtered by the show_* toggles; Settings last.
+        let mut v: Vec<Page> = Page::normalized_order(&self.cfg.page_order)
+            .into_iter()
+            .filter(|page| match page {
+                Page::Music => self.cfg.show_music,
+                Page::Notifications => self.cfg.show_notifications,
+                Page::Devices => self.cfg.show_devices,
+                Page::Pen => self.cfg.show_pen,
+                Page::Timer => self.cfg.show_timer,
+                Page::Water => self.cfg.show_water,
+                Page::Shortcuts => self.cfg.show_shortcuts,
+                Page::Shelf => self.cfg.show_shelf,
+                Page::Clipboard => self.cfg.show_clipboard,
+                Page::Notes => self.cfg.show_notes,
+                Page::Camera => self.cfg.show_camera,
+                Page::Capsule => self.cfg.show_capsule,
+                Page::Settings => true,
+            })
+            .collect();
         v.push(Page::Settings);
         v
     }
@@ -1080,25 +1063,14 @@ impl eframe::App for NotchApp {
         // cycle every page 1.4s so windows-latest screenshots
         // show real pages; exit after one full cycle.
         if self.smoke_start.is_some() {
-            // All 12 pages regardless of saved config, 4s dwell
+            // All 13 pages regardless of saved config, 4s dwell
             // each. After 1s (springs settled) write a marker
             // file; CI waits for it, screenshots, no timing race.
             // Hover-collapse below is overridden for smoke.
-            let pages = [
-                Page::Music,
-                Page::Notifications,
-                Page::Devices,
-                Page::Pen,
-                Page::Timer,
-                Page::Water,
-                Page::Shortcuts,
-                Page::Shelf,
-                Page::Clipboard,
-                Page::Notes,
-                Page::Camera,
-                Page::Capsule,
-                Page::Settings,
-            ];
+            // Default order (Capsule third) + Settings last,
+            // matching the nav a fresh install shows.
+            let mut pages = Page::DEFAULT_ORDER.to_vec();
+            pages.push(Page::Settings);
             if self.smoke_idx >= pages.len() {
                 if let Some(dir) = &self.smoke_dir {
                     let _ = std::fs::write(dir.join("done.ready"), "done");
