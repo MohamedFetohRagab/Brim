@@ -10,7 +10,7 @@
   A customizable Windows notch, built from scratch in Rust.<br>
   One small pill at the top of your screen for music, notifications,
   devices, drawing, files, shortcuts, a timer, clipboard history,
-  quick notes, a camera, and more — 12 pages in all.
+  quick notes, a camera, and more — 13 pages in all.
 </p>
 
 <p align="center">
@@ -92,6 +92,16 @@ low memory use as the top priority.
   Settings). The camera runs only while this page is open, and
   the microphone is opened only while recording video — never
   for preview or photos (see Privacy).
+- **Capsule** — save your current desktop environment (apps,
+  window positions/sizes, documents where identifiable, and
+  browser tabs) and restore it later with one click. Capture
+  shows a preview you can trim before saving; restore modes
+  are All, Missing only, Selected, and Clean (normal close,
+  never forced). Chrome tabs are read locally via Chrome's
+  debugging interface **only if you enable the integration
+  and Chrome already exposes it** — no extension, no
+  passwords/cookies, nothing leaves this PC. Without it,
+  Chrome is captured partially (window only) and Brim says so.
 - **HUD peeks** — volume, brightness, Caps/Num Lock, keyboard
   language, charger and low-battery, and microphone-in-use
   indicators slide down from the notch.
@@ -176,6 +186,11 @@ your machine, under `%APPDATA%\Brim` unless noted.
   recording falls back to video-only). Photos and recordings
   are saved to `Pictures\Brim` by default, or the folder you
   pick in Settings; nothing is uploaded anywhere.
+- **Capsule** — capsules store references only (app paths,
+  document paths, tab URLs/titles, window geometry) in
+  `%APPDATA%\Brim\capsules.json`. No document contents,
+  cookies, passwords or tokens. Tab URLs with credentials
+  and internal browser pages are never stored.
 - **Notes, shelf, settings** — notes and reminders, shelf file
   copies (up to 10 MB each), pins, and settings persist in
   `%APPDATA%\Brim` so they survive restarts. Uninstalling
@@ -266,7 +281,7 @@ both zips.
   (outline/shoulder drawing).
 - `src/pages/` — one file per page: music, notifications,
   devices, pen, timer, water, shortcuts (Apps), shelf,
-  clipboard, notes, camera, settings (12 pages).
+  clipboard, notes, camera, capsule, settings (13 pages).
 - `src/state.rs`, `src/config.rs`, `src/theme.rs` — shared
   state/pure logic, settings and local stores, the three
   styles/design tokens.

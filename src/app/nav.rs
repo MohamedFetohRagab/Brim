@@ -318,7 +318,7 @@ pub(crate) fn nav_row(
 mod nav_tests {
     use super::*;
 
-    const ALL_PAGES: [Page; 12] = [
+    const ALL_PAGES: [Page; 13] = [
         Page::Music,
         Page::Notifications,
         Page::Devices,
@@ -330,23 +330,24 @@ mod nav_tests {
         Page::Clipboard,
         Page::Notes,
         Page::Camera,
+        Page::Capsule,
         Page::Settings,
     ];
     /// Approximate 12.5px label widths (Segoe UI); the solver
     /// must fit for ANY widths, so tests also use exaggerated
     /// ones. Notifications is the widest real label.
-    const LABEL_W: [f32; 12] = [
-        34.0, 82.0, 46.0, 22.0, 34.0, 36.0, 30.0, 32.0, 58.0, 34.0, 46.0, 48.0,
+    const LABEL_W: [f32; 13] = [
+        34.0, 82.0, 46.0, 22.0, 34.0, 36.0, 30.0, 32.0, 58.0, 34.0, 46.0, 48.0, 48.0,
     ];
 
     /// Audit H12: nav fits every panel width 360..=560 with
     /// every page active (content width = panel - 2*PAD).
     #[test]
     fn nav_layout_fits_all_widths_and_active_pages() {
-        for label_widths in [LABEL_W, [120.0; 12]] {
+        for label_widths in [LABEL_W, [120.0; 13]] {
             for panel_w in (360..=560).step_by(7) {
                 let available = panel_w as f32 - 2.0 * theme::PAD;
-                for active in 0..12 {
+                for active in 0..13 {
                     let layout = nav_layout(available, &label_widths, active);
                     let total: f32 = layout.widths.iter().sum::<f32>()
                         + layout.spacing * (layout.widths.len() as f32 - 1.0);
@@ -354,7 +355,7 @@ mod nav_tests {
                         total <= available + 0.01,
                         "panel {panel_w} active {active}: nav {total:.1} > {available:.1}"
                     );
-                    assert_eq!(layout.widths.len(), 12);
+                    assert_eq!(layout.widths.len(), 13);
                     if layout.show_label {
                         assert!(
                             layout.widths[active] >= 39.0 + label_widths[active] - 0.01,

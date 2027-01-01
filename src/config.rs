@@ -24,6 +24,13 @@ pub struct Config {
     pub show_notes: bool,
     #[serde(default = "default_true")]
     pub show_camera: bool,
+    #[serde(default = "default_true")]
+    pub show_capsule: bool,
+    /// Capsule Chrome CDP integration consent. Default OFF:
+    /// Brim only reads DevToolsActivePort / talks to local
+    /// CDP after the user enables it in the Capsule page.
+    #[serde(default)]
+    pub capsule_chrome_cdp: bool,
     /// Camera save folder; empty = Pictures\Brim default.
     #[serde(default)]
     pub camera_folder: String,
@@ -152,6 +159,8 @@ impl Default for Config {
             clipboard_retention_days: default_clipboard_retention_days(),
             show_notes: true,
             show_camera: true,
+            show_capsule: true,
+            capsule_chrome_cdp: false,
             camera_folder: String::new(),
             camera_mirror: true,
             camera_photo_png: false,

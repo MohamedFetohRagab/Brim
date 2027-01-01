@@ -3,6 +3,7 @@
 mod addon;
 mod app;
 mod arabic;
+mod capsule;
 mod config;
 mod fonts;
 mod icon_masks;

@@ -78,6 +78,7 @@ pub struct NotchApp {
     cam_rx: Receiver<CameraState>,
     cam_cmd: Sender<CameraCmd>,
     cam_page: pages::camera::CameraPageState,
+    capsule: pages::capsule::CapsuleState,
     /// Camera worker Start sent (page open); Stop on leave/
     /// collapse/disable so camera is never on in background.
     cam_active: bool,
@@ -395,6 +396,7 @@ impl NotchApp {
             cam_rx,
             cam_cmd,
             cam_page: pages::camera::CameraPageState::default(),
+            capsule: pages::capsule::CapsuleState::default(),
             cam_active: false,
             clip_enabled_sent: None,
             retract_suppress: false,
@@ -493,6 +495,9 @@ impl NotchApp {
         }
         if self.cfg.show_camera {
             v.push(Page::Camera);
+        }
+        if self.cfg.show_capsule {
+            v.push(Page::Capsule);
         }
         v.push(Page::Settings);
         v
@@ -1091,6 +1096,7 @@ impl eframe::App for NotchApp {
                 Page::Clipboard,
                 Page::Notes,
                 Page::Camera,
+                Page::Capsule,
                 Page::Settings,
             ];
             if self.smoke_idx >= pages.len() {
@@ -1341,7 +1347,9 @@ impl eframe::App for NotchApp {
             self.cam_active = false;
             let _ = self.cam_cmd.send(CameraCmd::Stop);
         }
-        let editor_open = self.cfg.show_notes && self.notes.editor_open() && !tool_active;
+        let editor_open = ((self.cfg.show_notes && self.notes.editor_open())
+            || (self.cfg.show_capsule && self.page == Page::Capsule && self.capsule.editor_open()))
+            && !tool_active;
         // Keyboard: editor (or any focused text field) must
         // activate the window or typing goes to the app below.
         win::set_keyboard_wanted(editor_open || ctx.wants_keyboard_input(), self.hwnd_raw);
@@ -2326,6 +2334,11 @@ impl NotchApp {
                 accent,
                 &self.cam_cmd,
             ),
+            Page::Capsule => {
+                if pages::capsule::ui(&mut content, &mut self.capsule, &mut self.cfg, accent) {
+                    self.cfg.save();
+                }
+            }
             Page::Settings => {
                 if pages::settings::ui(&mut content, &mut self.cfg, accent) {
                     theme::set_style(&self.cfg.style);

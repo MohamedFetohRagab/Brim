@@ -8,6 +8,7 @@ use crate::state::*;
 use std::sync::mpsc::{Receiver, Sender};
 
 mod camera;
+pub mod capsule;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]

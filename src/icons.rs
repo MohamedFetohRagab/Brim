@@ -37,7 +37,6 @@ pub const CLOCK: Icon = data::CLOCK;
 pub const TIMER: Icon = data::TIMER;
 pub const LIGHTNING: Icon = data::LIGHTNING;
 pub const GRID: Icon = data::GRID;
-#[allow(dead_code)]
 pub const BOX: Icon = data::BOX;
 pub const PLUS: Icon = data::PLUS;
 pub const SAFE: Icon = data::SAFE;
