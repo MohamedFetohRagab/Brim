@@ -12,6 +12,9 @@ use eframe::egui;
 pub struct CameraPageState {
     pub texture: Option<egui::TextureHandle>,
     pub frame_size: (u32, u32),
+    /// Seq of the frame currently in `texture`; a repaint
+    /// with the same seq does not re-upload (audit M3).
+    uploaded_seq: u64,
     /// Photo countdown deadline (egui time), if running.
     pub countdown_until: Option<f64>,
 }
@@ -37,21 +40,29 @@ pub fn ui(
     accent: egui::Color32,
     cmd_tx: &std::sync::mpsc::Sender<CameraCmd>,
 ) {
-    // Upload latest preview frame (only when a new one came).
-    if let Some((w, h, rgba)) = &cam.frame {
-        if *w > 0 && *h > 0 && rgba.len() == (w * h * 4) as usize {
-            let image = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
-            match &mut page.texture {
-                Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-                None => {
-                    page.texture = Some(ui.ctx().load_texture(
-                        "brim-camera",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ))
+    // Upload latest preview frame only when its sequence
+    // number changed (audit M3: previously every repaint —
+    // hover animation, countdown — re-copied the RGBA into
+    // a ColorImage and re-uploaded ~0.9 MB to the GPU).
+    let new_frame = page.texture.is_none() || cam.frame_seq != page.uploaded_seq;
+    if new_frame {
+        if let Some((w, h, rgba)) = &cam.frame {
+            if *w > 0 && *h > 0 && rgba.len() == (w * h * 4) as usize {
+                let image =
+                    egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+                match &mut page.texture {
+                    Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        page.texture = Some(ui.ctx().load_texture(
+                            "brim-camera",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ))
+                    }
                 }
+                page.frame_size = (*w, *h);
+                page.uploaded_seq = cam.frame_seq;
             }
-            page.frame_size = (*w, *h);
         }
     }
 
@@ -197,9 +208,9 @@ pub fn ui(
 
     // Status line: last saved / recording / errors.
     let line = if cam.last_saved.is_empty() {
-        cam.status.clone()
+        cam.status.as_str()
     } else {
-        cam.last_saved.clone()
+        cam.last_saved.as_str()
     };
     if !line.is_empty() && line != "Camera on" {
         ui.add_space(4.0);

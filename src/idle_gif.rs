@@ -11,6 +11,12 @@ use std::time::Duration;
 pub const MAX_GIF_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_FRAMES: usize = 120;
 pub const MAX_FRAME_PX: u32 = 96;
+/// Native canvas cap: frames are composited at native size
+/// by the decoder before downscaling, so an uncapped
+/// 8000x8000 GIF would transiently allocate ~256 MB per
+/// frame even though the stored textures are tiny
+/// (audit M14). 4096x4096 RGBA ~= 64 MB worst transient.
+pub const MAX_CANVAS_PX: u32 = 4096;
 
 pub struct IdleGif {
     pub frames: Vec<(egui::TextureHandle, Duration)>,
@@ -81,28 +87,37 @@ fn is_plain_file_name(name: &str) -> bool {
 
 /// Decode GIF bytes into capped, downscaled textures.
 /// Returns Err with a user-readable reason on bad/oversize input.
+///
+/// Frames are decoded and downscaled ONE AT A TIME
+/// (audit M14): previously all <=120 frames were collected
+/// at native resolution first — a 2000x2000 GIF meant
+/// ~1.9 GB transient. Now at most one native frame (canvas
+/// capped at MAX_CANVAS_PX) exists beside the downscaled
+/// textures.
 pub fn load_idle_gif(ctx: &egui::Context, bytes: &[u8]) -> Result<IdleGif, String> {
-    use image::AnimationDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
     if bytes.len() as u64 > MAX_GIF_BYTES {
         return Err("GIF is larger than 10 MB".into());
     }
     let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|_| "That file is not a valid GIF".to_string())?;
-    let frames = decoder
-        .into_frames()
-        .take(MAX_FRAMES)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "Could not decode that GIF".to_string())?;
-    if frames.is_empty() {
-        return Err("That GIF has no frames".into());
+    let (cw, ch) = decoder.dimensions();
+    if cw == 0 || ch == 0 || cw > MAX_CANVAS_PX || ch > MAX_CANVAS_PX {
+        return Err("That GIF is too large".into());
     }
-    let mut out = Vec::with_capacity(frames.len());
+    let mut out: Vec<(egui::TextureHandle, Duration)> = Vec::new();
     let mut total = Duration::ZERO;
-    for (i, frame) in frames.into_iter().enumerate() {
+    for frame in decoder.into_frames().take(MAX_FRAMES) {
+        let frame = frame.map_err(|_| "Could not decode that GIF".to_string())?;
         let (num, den) = frame.delay().numer_denom_ms();
         let delay = Duration::from_millis(clamp_delay_ms(num, den));
         total += delay;
         let img = frame.into_buffer();
+        // A frame buffer larger than the canvas cap should
+        // not happen, but never downscale-allocate blindly.
+        if img.width() > MAX_CANVAS_PX || img.height() > MAX_CANVAS_PX {
+            return Err("That GIF is too large".into());
+        }
         let img = if img.width() > MAX_FRAME_PX || img.height() > MAX_FRAME_PX {
             image::imageops::resize(
                 &img,
@@ -115,27 +130,77 @@ pub fn load_idle_gif(ctx: &egui::Context, bytes: &[u8]) -> Result<IdleGif, Strin
         };
         let size = [img.width() as usize, img.height() as usize];
         let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-        let tex = ctx.load_texture(format!("idle-gif-{i}"), color, egui::TextureOptions::LINEAR);
+        let tex = ctx.load_texture(
+            format!("idle-gif-{}", out.len()),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
         out.push((tex, delay));
+        // `img` (native frame) drops here, before the next
+        // frame is decoded.
+    }
+    if out.is_empty() {
+        return Err("That GIF has no frames".into());
     }
     Ok(IdleGif { frames: out, total })
+}
+
+/// Load an idle GIF from disk checking the size BEFORE
+/// reading it (audit M14: the caller previously read the
+/// whole file unbounded and only then hit the 10 MB check
+/// in load_idle_gif). The read itself is also capped, so a
+/// file that grows between metadata and read cannot blow
+/// past the limit.
+#[allow(dead_code)] // app.rs switch to this is a follow-up outside this pass
+pub fn load_idle_gif_file(ctx: &egui::Context, path: &std::path::Path) -> Result<IdleGif, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_GIF_BYTES {
+        return Err("GIF is larger than 10 MB".into());
+    }
+    let bytes = read_capped(path, MAX_GIF_BYTES)?;
+    load_idle_gif(ctx, &bytes)
+}
+
+/// Read at most `cap` bytes; error if the file is larger.
+fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > cap {
+        return Err("GIF is larger than 10 MB".into());
+    }
+    Ok(bytes)
 }
 
 /// Validate + copy an uploaded GIF into the config folder.
 /// Returns the stored file name for config.
 pub fn store_idle_gif(src: &std::path::Path) -> Result<String, String> {
+    // Size check before read, and the read is capped too
+    // (audit M14).
     let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
     if meta.len() > MAX_GIF_BYTES {
         return Err("GIF is larger than 10 MB".into());
     }
-    let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+    let bytes = read_capped(src, MAX_GIF_BYTES)?;
     if !is_gif_header(&bytes) {
         return Err("That file is not a GIF".into());
     }
     let dir = crate::config::config_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let name = "idle.gif".to_string();
-    std::fs::write(dir.join(&name), &bytes).map_err(|e| e.to_string())?;
+    // Atomic-ish store: write a temp file in the same
+    // folder, then rename over the old GIF, so a crash or
+    // full disk mid-write cannot leave a truncated
+    // idle.gif that fails to decode on every start.
+    let tmp = dir.join("idle.gif.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join(&name)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(name)
 }
 
@@ -164,6 +229,7 @@ mod tests {
     fn caps_are_sane() {
         assert_eq!(MAX_FRAMES, 120);
         assert_eq!(MAX_GIF_BYTES, 10 * 1024 * 1024);
+        assert_eq!(MAX_CANVAS_PX, 4096);
         // Worst-case decoded RAM stays bounded (~4.4 MB).
         let worst = MAX_FRAMES as u64 * MAX_FRAME_PX as u64 * MAX_FRAME_PX as u64 * 4;
         assert!(worst <= 5 * 1024 * 1024);

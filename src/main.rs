@@ -13,6 +13,7 @@ mod log;
 mod magnifier_overlay;
 mod pages;
 mod pen_overlay;
+mod persist;
 mod state;
 mod theme;
 mod win;
@@ -34,6 +35,7 @@ fn app_icon() -> egui::IconData {
 fn main() -> eframe::Result {
     log::init();
     log::install_panic_hook();
+    persist::clean_tmp(&config::config_dir());
     let launch = addon::parse_args(std::env::args().skip(1));
     if launch.uninstall {
         addon::run_uninstall();

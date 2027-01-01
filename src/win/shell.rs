@@ -20,9 +20,34 @@ pub fn clock_parts(format: &str) -> String {
     let twelve = match format {
         "12h" => true,
         "24h" => false,
-        _ => windows_uses_12h(),
+        _ => cached_windows_uses_12h(),
     };
     format_hm(t.wHour, t.wMinute, twelve)
+}
+
+/// The Windows 12h/24h preference, cached (audit M4):
+/// `windows_uses_12h()` opens and reads the registry, and
+/// clock_parts runs on every collapsed frame (80 ms
+/// cadence while music plays / the mascot animates).
+/// Refresh at most hourly — a user flipping the Windows
+/// time-format setting sees it within the hour, and
+/// explicit "12h"/"24h" config never touches this.
+fn cached_windows_uses_12h() -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((at, twelve)) = *guard {
+            if at.elapsed() < Duration::from_secs(3600) {
+                return twelve;
+            }
+        }
+        let twelve = windows_uses_12h();
+        *guard = Some((Instant::now(), twelve));
+        return twelve;
+    }
+    windows_uses_12h()
 }
 
 /// Local UTC offset in seconds (for note reminder parsing):

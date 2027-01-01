@@ -70,7 +70,7 @@ pub fn spawn_system(tx: Sender<SysEvent>) {
             }
 
             // Brightness via Dxva2 every ~1s; absent on many desktops.
-            if tick % 8 == 0 {
+            if tick.is_multiple_of(8) {
                 if let Some(b) = read_brightness() {
                     if let Some(prev) = last_bright {
                         if (prev - b).abs() > 0.001 {
@@ -107,7 +107,7 @@ pub fn spawn_system(tx: Sender<SysEvent>) {
             }
 
             // Battery + mic every ~2.2s.
-            if tick % 18 == 0 {
+            if tick.is_multiple_of(18) {
                 if !BATTERY_GATE.load(Ordering::Relaxed) {
                     last_power = None;
                     low_warned = 0;

@@ -19,10 +19,41 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// the queue never holds more than one snapshot. Returns
 /// false only when the consumer is gone (worker should exit).
 pub(super) fn send_latest<T>(tx: &SyncSender<T>, value: T) -> bool {
+    !matches!(send_latest_outcome(tx, value), SendOutcome::Disconnected)
+}
+
+/// Outcome of a latest-wins send, for producers that must
+/// know whether this exact snapshot reached the channel
+/// (e.g. media album art is sent only on revision change,
+/// so a dropped snapshot must be retried, not forgotten).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SendOutcome {
+    Delivered,
+    /// Channel full: snapshot dropped, consumer still has
+    /// the previous one. Producer stays alive.
+    Dropped,
+    Disconnected,
+}
+
+pub(super) fn send_latest_outcome<T>(tx: &SyncSender<T>, value: T) -> SendOutcome {
     match tx.try_send(value) {
-        Ok(()) | Err(TrySendError::Full(_)) => true,
-        Err(TrySendError::Disconnected(_)) => false,
+        Ok(()) => SendOutcome::Delivered,
+        Err(TrySendError::Full(_)) => SendOutcome::Dropped,
+        Err(TrySendError::Disconnected(_)) => SendOutcome::Disconnected,
     }
+}
+
+/// Worker-health log throttle (audit H9): returns true at
+/// most once per `interval`, so a persistently failing
+/// Windows call is visible in the log without flooding it
+/// (and flushing the file) on every poll.
+pub(super) fn log_due(last: &mut Option<std::time::Instant>, interval: Duration) -> bool {
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < interval) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 pub(super) fn format_hm(hour: u16, minute: u16, twelve: bool) -> String {
@@ -117,7 +148,9 @@ pub(super) fn pump_messages() {
 }
 
 /// Wait for a WinRT async op with a hard timeout (v15: the
-/// old unbounded .get() is a prime hang suspect). Returns
+/// old unbounded blocking wait is a prime hang suspect;
+/// audit H5-H7: every WinRT wait in media/devices goes
+/// through here, none blocks unbounded). Returns
 /// Err(message) on timeout/failure instead of blocking.
 pub(super) fn wait_async<T>(
     op: &windows_future::IAsyncOperation<T>,
@@ -134,15 +167,20 @@ where
                 return op.GetResults().map_err(|e| format!("{e}"));
             }
             Ok(AsyncStatus::Error) => {
-                return Err("Windows returned an error".into());
+                // GetResults on a failed op yields the real
+                // HRESULT; surface it for the health log.
+                return Err(match op.GetResults() {
+                    Err(e) => format!("{e}"),
+                    Ok(_) => "Windows returned an error".into(),
+                });
             }
             Ok(AsyncStatus::Canceled) => return Err("Request canceled".into()),
             _ => {
                 if start.elapsed() >= timeout {
                     let _ = op.Cancel();
                     return Err(format!(
-                        "Timed out after {}s waiting for Windows",
-                        timeout.as_secs()
+                        "Timed out after {}ms waiting for Windows",
+                        timeout.as_millis()
                     ));
                 }
                 pump_messages();
@@ -164,14 +202,19 @@ pub(super) fn wait_action(
             Ok(AsyncStatus::Completed) => {
                 return op.GetResults().map_err(|e| format!("{e}"));
             }
-            Ok(AsyncStatus::Error) => return Err("Windows returned an error".into()),
+            Ok(AsyncStatus::Error) => {
+                return Err(match op.GetResults() {
+                    Err(e) => format!("{e}"),
+                    Ok(_) => "Windows returned an error".into(),
+                });
+            }
             Ok(AsyncStatus::Canceled) => return Err("Request canceled".into()),
             _ => {
                 if start.elapsed() >= timeout {
                     let _ = op.Cancel();
                     return Err(format!(
-                        "Timed out after {}s waiting for Windows",
-                        timeout.as_secs()
+                        "Timed out after {}ms waiting for Windows",
+                        timeout.as_millis()
                     ));
                 }
                 pump_messages();
@@ -185,7 +228,7 @@ pub(super) fn read_thumbnail(
     reference: &windows::Storage::Streams::IRandomAccessStreamReference,
 ) -> Option<Vec<u8>> {
     use windows::Storage::Streams::DataReader;
-    // v15 review: these waits were unbounded .get() — a logo
+    // v15 review: these waits were unbounded — a logo
     // stream that never completes would hang the whole
     // notifications thread (no list, no peek, no bell).
     // Hard timeouts, same as every other async wait.

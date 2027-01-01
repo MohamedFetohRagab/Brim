@@ -5,6 +5,25 @@ iteratively on a real Windows machine.
 
 ## Unreleased
 
+- Clipboard privacy: content marked do-not-store by other apps
+  (password managers' opt-out formats) is never captured;
+  captured history expires after a retention window (24 h /
+  7 d / 30 d / forever, default 7 d, pinned exempt); deleted
+  items leave hash-only tombstones instead of content
+  previews; enabling the page no longer captures whatever was
+  already on the clipboard.
+- Camera privacy: preview and photos are video-only — the
+  microphone is opened only while recording video, with a
+  video-only fallback if it is denied.
+- Docs/CI truth pass: README/CONTRIBUTING now describe the
+  real 12 pages and 3 styles and the privacy model above;
+  CI gained a `cargo audit` gate, a clippy
+  `--all-targets -- -D warnings` job (non-blocking until the
+  remaining lints are fixed), an exe-size budget, a smoke
+  content assertion (blank shots fail), SHA-pinned actions, a
+  checksum-verified llvm-mingw, least-privilege permissions,
+  and `SHA256SUMS` on releases. Added `docs/ARCHITECTURE.md`,
+  `docs/PLUGINS.md` (proposal only), and `SECURITY.md`.
 - Renamed everything to Brim: `brim.exe`, `brim-setup.exe`,
   `brim-windows.zip`, installs to `%LOCALAPPDATA%\Programs\Brim`,
   settings in `%APPDATA%\Brim\brim.json` (migrated automatically
@@ -21,17 +40,12 @@ iteratively on a real Windows machine.
   `notifications`, `devices`, `system`, `tray`, `shell`,
   `common`), and `app.rs` gained `src/app/` (`animation`,
   `peeks`, `pill`). Non-Windows stubs are preserved.
-- Lyrics parser hardened against malformed LRCLIB responses:
-  input, line, stamp, and text-length caps; absurd timestamps
-  (overflow/infinite, out-of-range seconds) rejected; search
-  hits and JSON body size bounded. Expanded unit tests for
-  lyrics, Arabic shaping, idle GIF timing, and the logger —
-  including a fix for multiline Arabic text gaining a spurious
-  blank line.
-- CI: new `windows-latest` job runs `cargo test` + clippy
-  natively (tests cannot run on Linux; advisory until its
-  first green run), and `cargo audit` now gates the Linux
-  cross-compile job alongside fmt/clippy/import checks.
+- Expanded unit tests for Arabic shaping, idle GIF timing,
+  and the logger — including a fix for multiline Arabic text
+  gaining a spurious blank line.
+- CI: new `windows-latest` job runs `cargo test` natively
+  (tests cannot run on Linux), and publishing is gated on
+  build + test + a real-Windows smoke run through all pages.
 - File logger at `%APPDATA%\TinyNotch\log.txt` (256 KiB
   rotation, panic hook, no sensitive content): startup,
   config failures, worker/registry/tray failures are now
@@ -54,9 +68,8 @@ iteratively on a real Windows machine.
 
 
 - Music page redesigned after the wyspa/Ripple Island design:
-  square album art centered vertically, thin transport border, title with the synced-lyrics
-  toggle beside it (LRCLIB, also in Settings > Music, struck
-  through when off), one small artist line (no album), small-font lyrics area only while enabled, rounded art clipped overflow-hidden, the normal
+  square album art centered vertically, one small artist line
+  (no album), rounded art clipped overflow-hidden, the normal
   Spotify-style seek bar, transport wide under the bar.
   The right column aligns exactly with the square art box:
   title at its top edge, transport at its bottom edge.

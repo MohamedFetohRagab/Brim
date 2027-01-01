@@ -72,15 +72,15 @@ pub struct Look {
 }
 
 fn parse_hex(s: &str) -> Option<[u8; 3]> {
-    let h = s.strip_prefix('#')?;
-    if h.len() < 6 {
+    let h = s.strip_prefix('#')?.as_bytes();
+    if h.len() < 6 || !h[..6].iter().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    Some([
-        u8::from_str_radix(&h[0..2], 16).ok()?,
-        u8::from_str_radix(&h[2..4], 16).ok()?,
-        u8::from_str_radix(&h[4..6], 16).ok()?,
-    ])
+    let pair = |i: usize| {
+        let v = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        Some(v(h[i])? * 16 + v(h[i + 1])?)
+    };
+    Some([pair(0)?, pair(2)?, pair(4)?])
 }
 
 pub fn parse_look(text: &str) -> Option<Look> {

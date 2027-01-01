@@ -155,8 +155,15 @@ pub const STYLES: &[(&str, &str, Palette)] = &[
             border: (15, 23, 42, 36),
             text: (15, 23, 42, 250),
             dim: (51, 65, 85, 220),
-            faint: (90, 105, 128, 205),
-            accent: (2, 132, 199),
+            // Audit H11/§6: was (90,105,128,205) = 3.45:1
+            // on bg (fails AA for 11px). This is 5.26:1 on
+            // bg and 4.70:1 on a card, still lighter than dim.
+            faint: (78, 93, 114, 238),
+            // Was (2,132,199): neither white (4.10:1) nor
+            // dark (4.43:1) text on it met AA, and it was
+            // 3.75:1 on the Light bg. This is 4.92:1 under
+            // white text and 4.50:1 on bg (audit §6).
+            accent: (2, 118, 182),
         },
     ),
 ];
@@ -216,12 +223,35 @@ pub fn text_faint() -> egui::Color32 {
     c(palette().faint)
 }
 
-/// Foreground that stays readable on a filled accent surface
-/// (white/amber accents need dark text, saturated ones white).
+/// WCAG relative luminance of an opaque color.
+pub fn relative_luminance(color: egui::Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(color.r()) + 0.7152 * lin(color.g()) + 0.0722 * lin(color.b())
+}
+
+/// WCAG contrast ratio (1.0..=21.0) between two opaque colors.
+pub fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Foreground that stays readable on a filled accent surface:
+/// whichever of dark/white contrasts more (audit §6: the old
+/// luminance threshold put white on Blue at 3.68:1 and on Red
+/// at 2.77:1; picking the better side is >= ~4.5:1 for any
+/// accent, verified for the whole ACCENTS list in tests).
 pub fn on_accent(accent: egui::Color32) -> egui::Color32 {
-    let lum = 0.2126 * accent.r() as f32 + 0.7152 * accent.g() as f32 + 0.0722 * accent.b() as f32;
-    if lum > 150.0 {
-        egui::Color32::from_rgb(18, 22, 28)
+    let dark = egui::Color32::from_rgb(18, 22, 28);
+    if contrast_ratio(accent, dark) >= contrast_ratio(accent, egui::Color32::WHITE) {
+        dark
     } else {
         egui::Color32::WHITE
     }
@@ -294,6 +324,19 @@ pub fn slider<T: egui::emath::Numeric>(
     range: std::ops::RangeInclusive<T>,
     accent: egui::Color32,
 ) -> egui::Response {
+    slider_named(ui, value, range, accent, "Slider")
+}
+
+/// Slider with an accessible name (audit H11). Prefer this at
+/// call sites that know what the slider controls; `slider`
+/// keeps the generic name for existing callers.
+pub fn slider_named<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    accent: egui::Color32,
+    name: &str,
+) -> egui::Response {
     let old = (**ui.style()).clone();
     {
         let v = &mut ui.style_mut().visuals;
@@ -321,6 +364,11 @@ pub fn slider<T: egui::emath::Numeric>(
         egui::Slider::new(value, range).show_value(false),
     ));
     *ui.style_mut() = old;
+    let current = value.to_f64();
+    let enabled = ui.is_enabled();
+    let name = name.to_owned();
+    resp.widget_info(|| egui::WidgetInfo::slider(enabled, current, name.clone()));
+    focus_ring(ui.painter(), resp.rect, 10.0, &resp, accent);
     resp
 }
 
@@ -412,6 +460,13 @@ pub fn pointer(resp: egui::Response) -> egui::Response {
 
 /// iOS-style toggle switch. Returns true when flipped.
 pub fn toggle(ui: &mut egui::Ui, on: &mut bool, accent: egui::Color32) -> bool {
+    toggle_named(ui, on, accent, "Toggle")
+}
+
+/// Toggle with an accessible name (audit H11); existing
+/// callers get the generic name until they pass their row
+/// label through here.
+pub fn toggle_named(ui: &mut egui::Ui, on: &mut bool, accent: egui::Color32, name: &str) -> bool {
     let size = egui::vec2(40.0, 23.0);
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -461,6 +516,11 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool, accent: egui::Color32) -> bool {
         },
     );
     focus_ring(ui.painter(), rect, 11.5, &resp, accent);
+    let is_on = *on;
+    let name = name.to_owned();
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, is_on, name.clone())
+    });
     if enabled && resp.clicked() {
         *on = !*on;
         return true;
@@ -493,6 +553,21 @@ pub fn icon_button(
     color: egui::Color32,
     hover_fill: egui::Color32,
 ) -> bool {
+    icon_button_named(ui, glyph, diameter, icon_size, color, hover_fill, "Button")
+}
+
+/// Icon button with an accessible name (audit H11): an
+/// icon-only control is anonymous to a screen reader without it.
+#[allow(dead_code)]
+pub fn icon_button_named(
+    ui: &mut egui::Ui,
+    glyph: crate::icons::Icon,
+    diameter: f32,
+    icon_size: f32,
+    color: egui::Color32,
+    hover_fill: egui::Color32,
+    name: &str,
+) -> bool {
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click());
     let resp = if enabled { pointer(resp) } else { resp };
@@ -517,6 +592,8 @@ pub fn icon_button(
             egui::Stroke::new(1.5_f32, color.gamma_multiply(0.8)),
         );
     }
+    let name = name.to_owned();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name.clone()));
     enabled && resp.clicked()
 }
 
@@ -686,6 +763,11 @@ pub fn button_selected_h(
             egui::StrokeKind::Outside,
         );
     }
+    let enabled = ui.is_enabled();
+    let name = label.to_owned();
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, name.clone())
+    });
     resp.clicked()
 }
 
@@ -746,11 +828,23 @@ pub fn chip_h(
             egui::StrokeKind::Outside,
         );
     }
+    let enabled = ui.is_enabled();
+    let name = label.to_owned();
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            enabled,
+            selected,
+            name.clone(),
+        )
+    });
     resp.clicked()
 }
 
 /// Modern text input: exact width (no left shift), px-3 py-2,
 /// rounded-md, hover border, focus = accent border + ring.
+/// Convenience wrapper; current callers use input_h directly.
+#[allow(dead_code)]
 pub fn input(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -831,6 +925,14 @@ pub fn input_h(
             egui::StrokeKind::Outside,
         );
     }
+    let enabled = ui.is_enabled();
+    let name = hint.to_owned();
+    let current = value.clone();
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, name.clone());
+        info.current_text_value = Some(current.clone());
+        info
+    });
     resp
 }
 
@@ -897,10 +999,124 @@ pub fn segmented(
                 egui::StrokeKind::Outside,
             );
         }
+        let enabled = ui.is_enabled();
+        let is_selected = i == selected;
+        let name = (*label).to_owned();
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                enabled,
+                is_selected,
+                name.clone(),
+            )
+        });
         if resp.clicked() && i != selected {
             clicked = Some(i);
         }
         x += w;
     }
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Alpha-blend a palette tuple over an opaque backdrop and
+    /// return the resulting opaque color (what the eye sees).
+    fn blended(fg: (u8, u8, u8, u8), backdrop: (u8, u8, u8)) -> egui::Color32 {
+        let a = fg.3 as f32 / 255.0;
+        let mix = |f: u8, b: u8| (f as f32 * a + b as f32 * (1.0 - a)).round() as u8;
+        egui::Color32::from_rgb(
+            mix(fg.0, backdrop.0),
+            mix(fg.1, backdrop.1),
+            mix(fg.2, backdrop.2),
+        )
+    }
+
+    /// Audit H11/§6: every text level of every style must meet
+    /// WCAG AA (4.5:1) for small text against the style bg.
+    /// Light `faint` was 3.45:1 before this fix. The glass bg
+    /// is near-opaque (alpha 242); blend it over black, the
+    /// darkest plausible desktop behind it.
+    #[test]
+    fn palette_text_contrast_meets_aa() {
+        for (name, _, pal) in STYLES {
+            let bg = blended(pal.bg, (0, 0, 0));
+            let bg_rgb = (bg.r(), bg.g(), bg.b());
+            for (level, fg) in [("text", pal.text), ("dim", pal.dim), ("faint", pal.faint)] {
+                let ratio = contrast_ratio(blended(fg, bg_rgb), bg);
+                assert!(ratio >= 4.5, "{name} {level} contrast {ratio:.2}:1 < 4.5:1");
+            }
+            // Faint text also sits on cards; check that stack too.
+            let card = blended(pal.card, bg_rgb);
+            let ratio = contrast_ratio(blended(pal.faint, (card.r(), card.g(), card.b())), card);
+            assert!(
+                ratio >= 4.5,
+                "{name} faint-on-card contrast {ratio:.2}:1 < 4.5:1"
+            );
+        }
+    }
+
+    /// Audit §6: text on a filled accent (primary button,
+    /// selected chip/segment) must meet AA for every accent
+    /// the user can pick, plus every style's own accent.
+    #[test]
+    fn on_accent_contrast_meets_aa_for_all_accents() {
+        let mut accents: Vec<(&str, (u8, u8, u8))> = ACCENTS.to_vec();
+        for (name, _, pal) in STYLES {
+            accents.push((name, pal.accent));
+        }
+        for (name, (r, g, b)) in accents {
+            let accent = egui::Color32::from_rgb(r, g, b);
+            let ratio = contrast_ratio(accent, on_accent(accent));
+            assert!(
+                ratio >= 4.5,
+                "on_accent({name}) contrast {ratio:.2}:1 < 4.5:1"
+            );
+        }
+    }
+
+    /// Headless render: every shared control draws without
+    /// panicking and registers an accessible name (the
+    /// widget_info path is exercised; with accesskit enabled
+    /// these become the screen-reader names).
+    #[test]
+    fn theme_controls_render_headless() {
+        let ctx = egui::Context::default();
+        let accent = egui::Color32::from_rgb(56, 189, 248);
+        let mut on = true;
+        let mut level = 0.5f32;
+        let mut input_text = String::from("hello");
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(404.0, 268.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = button(ui, "Save", Btn::Primary, accent, 0.0);
+                    let _ = button_selected(ui, "Tab", Btn::Secondary, accent, 0.0, true);
+                    let _ = chip(ui, "5m", true, accent);
+                    let _ = toggle_named(ui, &mut on, accent, "Water reminders");
+                    let _ = slider_named(ui, &mut level, 0.0..=1.0, accent, "Volume");
+                    let _ = input(ui, &mut input_text, "Title", 200.0, 1, accent);
+                    let _ = segmented(ui, &["Dark", "Tinted", "Light"], 0, accent);
+                    let _ = icon_button_named(
+                        ui,
+                        crate::icons::SETTINGS,
+                        32.0,
+                        17.0,
+                        text(),
+                        card_hover(),
+                        "Settings",
+                    );
+                });
+            },
+        );
+        assert!(!out.shapes.is_empty(), "controls produced no shapes");
+    }
 }

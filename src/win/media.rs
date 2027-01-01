@@ -51,7 +51,8 @@ fn ordered_sessions(
             // ranking (playing/paused sessions).
             let has_metadata = if playing || paused {
                 sess.TryGetMediaPropertiesAsync()
-                    .and_then(|o| o.get())
+                    .ok()
+                    .and_then(|op| wait_async(&op, Duration::from_millis(500)).ok())
                     .map(|props| {
                         !props
                             .Title()
@@ -101,6 +102,7 @@ pub fn set_media_enabled(enabled: bool) {
 }
 
 pub fn spawn_media(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) {
+    crate::log::info("media worker starting");
     std::thread::spawn(move || {
         let reason = media_worker(tx, rx);
         crate::log::warn(&format!("media worker exiting: {reason}"));
@@ -116,7 +118,19 @@ fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static 
     let mut manager_fail_logged = false;
     let mut was_enabled = false;
     let mut art = ArtTracker::default();
-    let mut last_thumb: Option<Vec<u8>> = None;
+    // Shared art bytes: snapshots clone the Arc, never the
+    // PNG. The payload is included only in the first
+    // delivered snapshot carrying a new revision (H5/H8);
+    // `sent_revision` advances only on actual delivery, so
+    // a snapshot dropped on a full channel is retried.
+    let mut last_thumb: Option<std::sync::Arc<[u8]>> = None;
+    let mut sent_revision: u64 = 0;
+    let mut manager_retry_delay = Duration::from_secs(1);
+    // Worker-health log throttles (H9).
+    let mut props_fail_log: Option<std::time::Instant> = None;
+    let mut cmd_fail_log: Option<std::time::Instant> = None;
+    let mut drop_log: Option<std::time::Instant> = None;
+    let mut dropped_snapshots: u64 = 0;
     let clock = std::time::Instant::now();
     loop {
         if !MEDIA_ENABLED.load(Ordering::Relaxed) {
@@ -124,6 +138,7 @@ fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static 
                 was_enabled = false;
                 art.clear();
                 last_thumb = None;
+                sent_revision = 0;
                 crate::log::info("media worker disabled; polling stopped");
             }
             match rx.recv_timeout(Duration::from_millis(250)) {
@@ -148,6 +163,7 @@ fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static 
                         crate::log::info("media session manager recovered");
                         manager_fail_logged = false;
                     }
+                    manager_retry_delay = Duration::from_secs(1);
                     manager = Some(m);
                 }
                 Err(e) => {
@@ -156,16 +172,29 @@ fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static 
                     // while enabled instead of dying.
                     if !manager_fail_logged {
                         crate::log::error(&format!(
-                            "media session manager request failed: {e}; retrying"
+                            "media session manager request failed: {e}; retrying with backoff"
                         ));
                         manager_fail_logged = true;
                     }
-                    match rx.recv_timeout(Duration::from_secs(1)) {
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    // Back off 1s -> 30s instead of
+                    // re-requesting every second forever,
+                    // but wake in slices so disabling the
+                    // page / closing the channel is prompt.
+                    let deadline = std::time::Instant::now() + manager_retry_delay;
+                    manager_retry_delay = (manager_retry_delay * 2).min(Duration::from_secs(30));
+                    loop {
+                        if !MEDIA_ENABLED.load(Ordering::Relaxed)
+                            || std::time::Instant::now() >= deadline
+                        {
+                            break;
+                        }
+                        if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+                            rx.recv_timeout(Duration::from_millis(250))
+                        {
                             return "command channel closed";
                         }
-                        _ => continue,
                     }
+                    continue;
                 }
             }
         }
@@ -188,9 +217,16 @@ fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static 
                             } else {
                                 session.TrySkipPreviousAsync()
                             };
-                            op.and_then(|o| o.get()).unwrap_or(false)
+                            op.ok()
+                                .and_then(|op| wait_async(&op, Duration::from_secs(2)).ok())
+                                .unwrap_or(false)
                         });
                         if !accepted {
+                            if log_due(&mut cmd_fail_log, Duration::from_secs(30)) {
+                                crate::log::warn(
+                                    "media skip not accepted by any session; falling back to media key",
+                                );
+                            }
                             send_media_key(if next { 0xB0 } else { 0xB1 });
                         }
                     }
@@ -201,31 +237,48 @@ fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static 
                                 break;
                             }
                             done = match cmd {
-                                    MediaCmd::PlayPause => session
-                                        .GetPlaybackInfo()
-                                        .and_then(|i| i.PlaybackStatus())
-                                        .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                                        .and_then(|playing| {
-                                            if playing { session.TryPauseAsync()?.get() }
-                                            else { session.TryPlayAsync()?.get() }
-                                        })
-                                        .unwrap_or(false),
-                                    MediaCmd::Seek(secs) => {
-                                        let start = session.GetTimelineProperties()
-                                            .and_then(|t| t.StartTime())
-                                            .map(|t| t.Duration).unwrap_or(0);
-                                        let mut target = start + (secs * 10_000_000.0) as i64;
-                                        if let Ok(tl) = session.GetTimelineProperties() {
-                                            if let Ok(min) = tl.MinSeekTime() { target = target.max(min.Duration); }
-                                            if let Ok(max) = tl.MaxSeekTime() {
-                                                if max.Duration > 0 { target = target.min(max.Duration); }
+                                MediaCmd::PlayPause => {
+                                    let playing = session
+                                            .GetPlaybackInfo()
+                                            .and_then(|i| i.PlaybackStatus())
+                                            .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                                    match playing {
+                                        Ok(true) => session.TryPauseAsync(),
+                                        Ok(false) => session.TryPlayAsync(),
+                                        Err(_) => continue,
+                                    }
+                                    .ok()
+                                    .and_then(|op| wait_async(&op, Duration::from_secs(2)).ok())
+                                    .unwrap_or(false)
+                                }
+                                MediaCmd::Seek(secs) => {
+                                    let start = session
+                                        .GetTimelineProperties()
+                                        .and_then(|t| t.StartTime())
+                                        .map(|t| t.Duration)
+                                        .unwrap_or(0);
+                                    let mut target = start + (secs * 10_000_000.0) as i64;
+                                    if let Ok(tl) = session.GetTimelineProperties() {
+                                        if let Ok(min) = tl.MinSeekTime() {
+                                            target = target.max(min.Duration);
+                                        }
+                                        if let Ok(max) = tl.MaxSeekTime() {
+                                            if max.Duration > 0 {
+                                                target = target.min(max.Duration);
                                             }
                                         }
-                                        session.TryChangePlaybackPositionAsync(target)
-                                            .and_then(|o| o.get()).unwrap_or(false)
                                     }
-                                    _ => unreachable!(),
-                                };
+                                    session
+                                        .TryChangePlaybackPositionAsync(target)
+                                        .ok()
+                                        .and_then(|op| wait_async(&op, Duration::from_secs(2)).ok())
+                                        .unwrap_or(false)
+                                }
+                                _ => unreachable!(),
+                            };
+                        }
+                        if !done && log_due(&mut cmd_fail_log, Duration::from_secs(30)) {
+                            crate::log::warn("media command not accepted by any session");
                         }
                     }
                 }
@@ -305,68 +358,109 @@ fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static 
                     st.position_secs = (pos - start).clamp(0.0, st.duration_secs);
                 }
             }
-            if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|o| o.get()) {
-                st.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-                st.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-                let album = props
-                    .AlbumTitle()
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                st.album = album.clone();
-                // Raw AUMID in the key (not the friendly
-                // name): two browser profiles/apps that map
-                // to the same friendly name must not share
-                // a track identity.
-                let key = format!("{}|{}|{}|{}", raw_id, st.title, st.artist, album);
-                let now = clock.elapsed().as_secs_f64();
-                if art.observe(&key, now) {
-                    last_thumb = None;
-                }
-                if art.fetch_due(now) {
-                    let generation = art.generation;
-                    art.mark_fetch(now);
-                    let fetched = props
-                        .Thumbnail()
-                        .ok()
-                        .and_then(|t| read_thumbnail(&t))
-                        .filter(|bytes| image::load_from_memory(bytes).is_ok());
-                    if let Some(bytes) = fetched {
-                        // Re-read properties AFTER the fetch:
-                        // if the track moved on while the
-                        // stream was reading, discard.
-                        let key_after = session
-                            .TryGetMediaPropertiesAsync()
-                            .and_then(|o| o.get())
-                            .map(|p| {
-                                format!(
-                                    "{}|{}|{}|{}",
-                                    raw_id,
-                                    p.Title().map(|s| s.to_string()).unwrap_or_default(),
-                                    p.Artist().map(|s| s.to_string()).unwrap_or_default(),
-                                    p.AlbumTitle().map(|v| v.to_string()).unwrap_or_default()
-                                )
-                            })
-                            .unwrap_or_default();
-                        if art.accept(generation, &key_after, &bytes).is_some() {
-                            last_thumb = Some(bytes);
+            let props_result = session
+                .TryGetMediaPropertiesAsync()
+                .map_err(|e| format!("{e}"))
+                .and_then(|op| wait_async(&op, Duration::from_secs(2)));
+            match props_result {
+                Ok(props) => {
+                    st.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
+                    st.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+                    let album = props
+                        .AlbumTitle()
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    st.album = album.clone();
+                    // Raw AUMID in the key (not the friendly
+                    // name): two browser profiles/apps that map
+                    // to the same friendly name must not share
+                    // a track identity.
+                    let key = format!("{}|{}|{}|{}", raw_id, st.title, st.artist, album);
+                    let now = clock.elapsed().as_secs_f64();
+                    if art.observe(&key, now) {
+                        last_thumb = None;
+                        sent_revision = 0;
+                    }
+                    if art.fetch_due(now) {
+                        let generation = art.generation;
+                        art.mark_fetch(now);
+                        let fetched = props
+                            .Thumbnail()
+                            .ok()
+                            .and_then(|t| read_thumbnail(&t))
+                            .filter(|bytes| image::load_from_memory(bytes).is_ok());
+                        if let Some(bytes) = fetched {
+                            // Re-read properties AFTER the fetch:
+                            // if the track moved on while the
+                            // stream was reading, discard.
+                            let key_after = session
+                                .TryGetMediaPropertiesAsync()
+                                .ok()
+                                .and_then(|op| wait_async(&op, Duration::from_secs(2)).ok())
+                                .map(|p| {
+                                    format!(
+                                        "{}|{}|{}|{}",
+                                        raw_id,
+                                        p.Title().map(|s| s.to_string()).unwrap_or_default(),
+                                        p.Artist().map(|s| s.to_string()).unwrap_or_default(),
+                                        p.AlbumTitle().map(|v| v.to_string()).unwrap_or_default()
+                                    )
+                                })
+                                .unwrap_or_default();
+                            if art.accept(generation, &key_after, &bytes).is_some() {
+                                last_thumb = Some(std::sync::Arc::from(bytes));
+                            }
                         }
                     }
+                    st.thumbnail_key = art.key.clone();
+                    st.thumbnail_generation = art.generation;
+                    st.thumbnail_revision = art.revision;
+                    // Payload only on a revision the UI has
+                    // not been sent yet; otherwise None and the
+                    // UI keeps its decoded texture (H5/H8).
+                    st.thumbnail_png = if art_payload_due(art.revision, sent_revision) {
+                        last_thumb.clone()
+                    } else {
+                        None
+                    };
                 }
-                st.thumbnail_key = art.key.clone();
-                st.thumbnail_generation = art.generation;
-                st.thumbnail_revision = art.revision;
-                st.thumbnail_png = if art.revision != 0 {
-                    last_thumb.clone()
-                } else {
-                    None
-                };
+                Err(e) => {
+                    // This snapshot carries no track/art
+                    // identity, so the UI will clear its
+                    // texture; force the payload to be
+                    // re-sent with the next good snapshot
+                    // instead of losing art until the track
+                    // changes.
+                    sent_revision = 0;
+                    if log_due(&mut props_fail_log, Duration::from_secs(30)) {
+                        crate::log::warn(&format!("media properties fetch failed: {e}"));
+                    }
+                }
             }
         } else {
             art.clear();
             last_thumb = None;
+            sent_revision = 0;
         }
-        if !send_latest(&tx, st) {
-            return "snapshot channel closed";
+        let snapshot_revision = st.thumbnail_revision;
+        let payload_included = st.thumbnail_png.is_some();
+        match send_latest_outcome(&tx, st) {
+            SendOutcome::Delivered => {
+                if payload_included {
+                    sent_revision = snapshot_revision;
+                }
+            }
+            SendOutcome::Dropped => {
+                // sent_revision deliberately not advanced:
+                // the art payload is retried next poll.
+                dropped_snapshots += 1;
+                if log_due(&mut drop_log, Duration::from_secs(60)) {
+                    crate::log::warn(&format!(
+                        "media snapshots dropped on full channel: {dropped_snapshots} total"
+                    ));
+                }
+            }
+            SendOutcome::Disconnected => return "snapshot channel closed",
         }
     }
 }

@@ -15,6 +15,9 @@ fn picker_open_id() -> egui::Id {
 fn apps_slot_id() -> egui::Id {
     egui::Id::new("brim-apps-list-slot")
 }
+fn apps_cache_id() -> egui::Id {
+    egui::Id::new("brim-apps-list-cache")
+}
 fn search_id() -> egui::Id {
     egui::Id::new("brim-apps-search")
 }
@@ -22,7 +25,19 @@ fn icon_cache_id() -> egui::Id {
     egui::Id::new("brim-apps-icon-cache")
 }
 type AppsSlot = Arc<Mutex<Option<Vec<(String, String)>>>>;
-type IconCache = Arc<Mutex<std::collections::HashMap<String, Option<egui::TextureHandle>>>>;
+/// Enumerated apps, shared by Arc so a picker frame clones
+/// a pointer, not the whole list twice (audit M2).
+type AppsList = Arc<Vec<(String, String)>>;
+
+struct IconCacheInner {
+    map: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// Least-recently-used first; eviction removes one entry
+    /// instead of clearing the whole cache at the cap, which
+    /// made >64 apps re-extract icons repeatedly (audit M15).
+    order: std::collections::VecDeque<String>,
+}
+type IconCache = Arc<Mutex<IconCacheInner>>;
+const MAX_ICON_CACHE: usize = 128;
 
 /// v19 real app icon texture, extracted once per path and
 /// cached (failures cached too, so a bad path is not retried
@@ -31,13 +46,22 @@ fn icon_tex(ui: &egui::Ui, path: &str) -> Option<egui::TextureHandle> {
     let cache: IconCache = ui
         .memory(|m| m.data.get_temp(icon_cache_id()))
         .unwrap_or_else(|| {
-            let c: IconCache = Arc::new(Mutex::new(Default::default()));
+            let c: IconCache = Arc::new(Mutex::new(IconCacheInner {
+                map: Default::default(),
+                order: Default::default(),
+            }));
             ui.memory_mut(|m| m.data.insert_temp(icon_cache_id(), c.clone()));
             c
         });
-    if let Ok(g) = cache.lock() {
-        if let Some(v) = g.get(path) {
-            return v.clone();
+    if let Ok(mut g) = cache.lock() {
+        if let Some(v) = g.map.get(path).cloned() {
+            // Refresh recency (cache is small; linear scan ok).
+            if let Some(pos) = g.order.iter().position(|p| p == path) {
+                if let Some(key) = g.order.remove(pos) {
+                    g.order.push_back(key);
+                }
+            }
+            return v;
         }
     }
     let tex = crate::win::app_icon_rgba(path).map(|(w, h, rgba)| {
@@ -49,10 +73,15 @@ fn icon_tex(ui: &egui::Ui, path: &str) -> Option<egui::TextureHandle> {
         )
     });
     if let Ok(mut g) = cache.lock() {
-        if g.len() >= 64 {
-            g.clear();
+        if !g.map.contains_key(path) {
+            g.order.push_back(path.to_string());
+            while g.order.len() > MAX_ICON_CACHE {
+                if let Some(old) = g.order.pop_front() {
+                    g.map.remove(&old);
+                }
+            }
         }
-        g.insert(path.to_string(), tex.clone());
+        g.map.insert(path.to_string(), tex.clone());
     }
     tex
 }
@@ -163,7 +192,11 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
                 ui.memory_mut(|m| m.data.insert_temp(picker_open_id(), !open));
                 if !open {
                     let slot: AppsSlot = Arc::new(Mutex::new(None));
-                    ui.memory_mut(|m| m.data.insert_temp(apps_slot_id(), slot.clone()));
+                    ui.memory_mut(|m| {
+                        m.data.insert_temp(apps_slot_id(), slot.clone());
+                        m.data
+                            .insert_temp(apps_cache_id(), Option::<AppsList>::None);
+                    });
                     std::thread::spawn(move || {
                         let apps = crate::win::installed_apps();
                         if let Ok(mut g) = slot.lock() {
@@ -185,15 +218,33 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
         .memory(|m| m.data.get_temp(picker_open_id()))
         .unwrap_or(false);
     if picker_open {
-        let slot: Option<AppsSlot> = ui.memory(|m| m.data.get_temp(apps_slot_id()));
-        let apps_opt: Option<Vec<(String, String)>> = slot
-            .as_ref()
-            .and_then(|s| s.lock().ok().and_then(|g| g.clone()));
+        // Take the enumeration result out of its slot once
+        // and keep it as an Arc; frames after that clone
+        // only the Arc (audit M2: previously the whole list
+        // was cloned out of the mutex and again into `apps`
+        // on every picker frame).
+        let mut apps_opt: Option<AppsList> = ui
+            .memory(|m| m.data.get_temp::<Option<AppsList>>(apps_cache_id()))
+            .flatten();
+        if apps_opt.is_none() {
+            let slot: Option<AppsSlot> = ui.memory(|m| m.data.get_temp(apps_slot_id()));
+            if let Some(apps) = slot
+                .as_ref()
+                .and_then(|s| s.lock().ok().and_then(|mut g| g.take()))
+            {
+                let apps: AppsList = Arc::new(apps);
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(apps_cache_id(), Some(apps.clone()));
+                });
+                apps_opt = Some(apps);
+            }
+        }
         if apps_opt.is_none() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(80));
         }
-        let apps: Vec<(String, String)> = apps_opt.clone().unwrap_or_default();
+        let empty: AppsList = Arc::new(Vec::new());
+        let apps: &AppsList = apps_opt.as_ref().unwrap_or(&empty);
         let mut search: String = ui
             .memory(|m| m.data.get_temp(search_id()))
             .unwrap_or_default();
@@ -276,8 +327,8 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width() - 6.0);
                 let mut shown = 0;
-                for (name, path) in &apps {
-                    if !q.is_empty() && !name.to_lowercase().contains(&q) {
+                for (name, path) in apps.iter() {
+                    if !q.is_empty() && !contains_ignore_case(name, &q) {
                         continue;
                     }
                     shown += 1;
@@ -366,7 +417,7 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
             let tile_w = 92.0;
             let per_row =
                 (((ui.available_width() + 10.0) / (tile_w + 10.0)).floor() as usize).max(1);
-            for (row_i, chunk) in cfg.shortcuts.clone().chunks(per_row).enumerate() {
+            for (row_i, chunk) in cfg.shortcuts.chunks(per_row).enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     for (col_i, path) in chunk.iter().enumerate() {
@@ -449,6 +500,25 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
     changed
 }
 
+/// Case-insensitive substring check without allocating a
+/// lowercased copy of `name` for every picker row every
+/// frame (audit M2). `q` is already lowercased by the
+/// caller. ASCII fast path; non-ASCII falls back to the
+/// allocating Unicode lowercase comparison.
+fn contains_ignore_case(name: &str, q: &str) -> bool {
+    if name.is_ascii() && q.is_ascii() {
+        let (n, q) = (name.as_bytes(), q.as_bytes());
+        if q.is_empty() {
+            return true;
+        }
+        if q.len() > n.len() {
+            return false;
+        }
+        return n.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q));
+    }
+    name.to_lowercase().contains(q)
+}
+
 pub fn display_name(path: &str) -> String {
     let p = Path::new(path);
     p.file_stem()
@@ -464,5 +534,15 @@ mod tests {
     fn names() {
         assert_eq!(display_name(r"C:\Program Files\Zen\zen.exe"), "zen");
         assert_eq!(display_name(r"C:\Users\x\Desktop\VS Code.lnk"), "VS Code");
+    }
+
+    #[test]
+    fn search_matching() {
+        assert!(contains_ignore_case("Visual Studio Code", "studio"));
+        assert!(contains_ignore_case("Zen Browser", "zen"));
+        assert!(contains_ignore_case("Zen", ""));
+        assert!(!contains_ignore_case("Zen", "chrome"));
+        assert!(!contains_ignore_case("Ze", "zen"));
+        assert!(contains_ignore_case("Notepad++", "pad+"));
     }
 }

@@ -4,12 +4,18 @@ use eframe::egui;
 use std::path::PathBuf;
 
 /// Shelf page (v15, like Notchi's shelf): drop files in, they
-/// are COPIED to a small temp folder (session-only, cleaned on
-/// clear/remove; max 10 MB per file so it stays light), then
+/// are COPIED to the shelf folder under the config dir, then
 /// drag a tile OUT to Explorer/another app to drop the copy
-/// there (OLE CF_HDROP drag on Windows). Persistence was not
-/// specified by the user, so it is temporary by design.
+/// there (OLE CF_HDROP drag on Windows). Copies PERSIST
+/// across restarts until removed/cleared here (audit M11:
+/// this was previously misdocumented as session-only), so
+/// the shelf is capped: per file, item count, and total.
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_ITEMS: usize = 50;
+pub const MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+/// Startup directory scan bound: a shelf folder stuffed by
+/// something else must not hang the first frame.
+const MAX_SCAN_ENTRIES: usize = 1000;
 
 #[derive(Clone)]
 pub struct ShelfItem {
@@ -26,24 +32,45 @@ pub struct ShelfState {
 
 impl Default for ShelfState {
     fn default() -> Self {
-        let items = std::fs::read_dir(Self::shelf_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let meta = e.metadata().ok().filter(|m| m.is_file())?;
-                let stored = e.path();
-                Some(ShelfItem {
-                    name: e.file_name().to_string_lossy().into_owned(),
+        // Metadata only at startup — no file is read or
+        // hashed here (audit M11: previously every shelf
+        // file was read whole and hashed before first
+        // frame). `hash: 0` means "not computed yet"; it is
+        // filled in lazily by add() only for a same
+        // name+size dedupe candidate. Files over the caps
+        // are left on disk untouched, just not shown.
+        let mut items: Vec<ShelfItem> = Vec::new();
+        let mut total: u64 = 0;
+        let mut skipped = false;
+        if let Ok(entries) = std::fs::read_dir(Self::shelf_dir()) {
+            for entry in entries.take(MAX_SCAN_ENTRIES).flatten() {
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                if meta.len() > MAX_FILE_BYTES
+                    || items.len() >= MAX_ITEMS
+                    || total.saturating_add(meta.len()) > MAX_TOTAL_BYTES
+                {
+                    skipped = true;
+                    continue;
+                }
+                total += meta.len();
+                items.push(ShelfItem {
+                    name: entry.file_name().to_string_lossy().into_owned(),
                     size: meta.len(),
-                    hash: content_hash(&stored),
-                    stored,
-                })
-            })
-            .collect();
+                    hash: 0,
+                    stored: entry.path(),
+                });
+            }
+        }
         Self {
             items,
-            note: String::new(),
+            note: if skipped {
+                "Some shelf files are over the size/count limit and are not shown".into()
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -66,6 +93,15 @@ impl ShelfState {
             );
             return;
         }
+        if self.items.len() >= MAX_ITEMS {
+            self.note = format!("Shelf is full ({MAX_ITEMS} files) — remove one first");
+            return;
+        }
+        let total: u64 = self.items.iter().map(|i| i.size).sum();
+        if total.saturating_add(meta.len()) > MAX_TOTAL_BYTES {
+            self.note = "Shelf is full (100 MB total) — remove something first".into();
+            return;
+        }
         // v16 dedupe: same file (name+size+content hash) never
         // enters twice.
         let hash = content_hash(src);
@@ -73,11 +109,22 @@ impl ShelfState {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if self
-            .items
-            .iter()
-            .any(|i| i.name == src_name && i.size == meta.len() && i.hash == hash)
-        {
+        // Dedupe: same name+size+content. Hashes of items
+        // loaded at startup are lazy (0 = unknown), so fill
+        // them in only for actual name+size candidates.
+        let mut duplicate = false;
+        for item in &mut self.items {
+            if item.name == src_name && item.size == meta.len() {
+                if item.hash == 0 {
+                    item.hash = content_hash(&item.stored.clone());
+                }
+                if hash != 0 && item.hash == hash {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if duplicate {
             self.note = format!("{src_name} is already in the shelf");
             return;
         }
@@ -97,8 +144,8 @@ impl ShelfState {
             stored = dir.join(format!("{n}-{name}"));
             n += 1;
         }
-        match std::fs::copy(src, &stored) {
-            Ok(_) => {
+        match copy_capped(src, &stored) {
+            Ok(()) => {
                 self.note.clear();
                 self.items.push(ShelfItem {
                     name,
@@ -128,16 +175,68 @@ impl ShelfState {
 }
 
 /// FNV-1a content hash for shelf dedupe (name+size+hash).
+/// Streamed in chunks and capped at MAX_FILE_BYTES: a huge
+/// file is never read whole into RAM (audit M11). Returns
+/// 0 on error or when the file exceeds the cap (callers
+/// treat 0 as "unknown", never as a dedupe match).
 pub fn content_hash(path: &PathBuf) -> u64 {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
         return 0;
     };
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+    let mut buf = [0u8; 64 * 1024];
+    let mut read_total: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return h,
+            Ok(n) => {
+                read_total += n as u64;
+                if read_total > MAX_FILE_BYTES {
+                    return 0;
+                }
+                for b in &buf[..n] {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            Err(_) => return 0,
+        }
     }
-    h
+}
+
+/// Copy with a hard size cap, so a file that grows between
+/// the metadata check and the copy cannot blow past
+/// MAX_FILE_BYTES on disk. Partial copies are removed.
+fn copy_capped(src: &PathBuf, dst: &PathBuf) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::File::create(dst)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    let result = loop {
+        match input.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                written += n as u64;
+                if written > MAX_FILE_BYTES {
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "shelf file over size cap",
+                    ));
+                }
+                if let Err(e) = output.write_all(&buf[..n]) {
+                    break Err(e);
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    if result.is_err() {
+        drop(output);
+        let _ = std::fs::remove_file(dst);
+    }
+    result
 }
 
 pub fn fmt_size(bytes: u64) -> String {
@@ -310,7 +409,7 @@ pub fn ui(ui: &mut egui::Ui, shelf: &mut ShelfState, accent: egui::Color32) {
                     let gap = 10.0;
                     let per_row =
                         (((ui.available_width() + gap) / (tile_w + gap)).floor() as usize).max(1);
-                    for (row_i, chunk) in shelf.items.clone().chunks(per_row).enumerate() {
+                    for (row_i, chunk) in shelf.items.chunks(per_row).enumerate() {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for (col_i, item) in chunk.iter().enumerate() {
@@ -461,5 +560,30 @@ mod tests {
         assert_eq!(fmt_size(2048), "2 KB");
         assert_eq!(fmt_size(3 * 1024 * 1024), "3.0 MB");
         assert_eq!(MAX_FILE_BYTES, 10 * 1024 * 1024);
+        assert_eq!(MAX_ITEMS, 50);
+        assert_eq!(MAX_TOTAL_BYTES, 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hash_streams_and_caps() {
+        let dir = std::env::temp_dir().join(format!("brim-shelf-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.bin");
+        std::fs::write(&small, b"hello shelf").unwrap();
+        let h1 = content_hash(&small);
+        assert_ne!(h1, 0);
+        assert_eq!(h1, content_hash(&small));
+        // Empty file hashes to the FNV offset basis, not 0,
+        // so 0 stays an unambiguous "unknown" sentinel.
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(content_hash(&empty), 0xcbf29ce484222325);
+        // Missing file -> unknown.
+        assert_eq!(content_hash(&dir.join("nope.bin")), 0);
+        // copy_capped copies small files faithfully.
+        let dst = dir.join("copy.bin");
+        copy_capped(&small, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hello shelf");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

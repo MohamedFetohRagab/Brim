@@ -5,9 +5,9 @@ Thanks for your interest in Brim!
 - **Bug reports:** open an issue with your Windows version, what you
   expected, what happened, and a screenshot if it's visual. Check
   `%APPDATA%\Brim\log.txt` first and include the relevant
-  lines — the log contains operational facts only (no notification
-  text, lyrics queries, or picked file paths), so it is safe to
-  share.
+  lines — the log contains operational facts only (no
+  notification, clipboard, or note content, and no picked file
+  paths), so it is safe to share.
 - **Feature ideas:** open an issue first so we can talk about the
   idea before code is written.
 - **Pull requests:** keep changes small and focused, and match the
@@ -23,7 +23,7 @@ Thanks for your interest in Brim!
 
 ```powershell
 cargo fmt --all
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
@@ -32,21 +32,28 @@ for the host target (winit has no supported platform with
 eframe's feature set here), so from Linux use
 `cargo check --target x86_64-pc-windows-gnu` (llvm-mingw on PATH)
 and let CI run the tests. CI (`.github/workflows/build.yml`)
-cross-compiles the release packages from Linux with fmt, clippy,
-`cargo audit`, and a non-system-DLL import check as gates, and
-runs `cargo test` + clippy natively in a `windows-latest` job.
+cross-compiles the release packages from Linux, gated by fmt,
+`cargo audit`, a non-system-DLL import check, and an exe-size
+budget; `windows-latest` jobs run `cargo test` natively and
+smoke-run the built exe through all 12 pages. Publishing
+requires build + clippy + audit + test + smoke to pass.
+Clippy (`--all-targets -- -D warnings`, Windows target) is a
+hard gate — please don't add new warnings.
 
 ## Where things live
 
 - `src/win/` — Windows integration by responsibility (`window`,
-  `media`, `notifications`, `devices`, `system`, `tray`,
-  `shell`, `common`); keep the non-Windows stubs in
-  `src/win/mod.rs` in sync with any new public function.
+  `media`, `notifications`, `devices`, `clipboard`, `camera`,
+  `system`, `tray`, `shell`, `common`); keep the non-Windows
+  stubs in `src/win/mod.rs` in sync with any new public
+  function.
 - `src/app.rs` + `src/app/` (`animation`, `peeks`, `pill`) — the
   notch state, spring animation, peek gating, pill drawing.
-- `src/pages/` — one file per page. Pure logic belongs in
-  testable helpers (see `src/state.rs`, `src/lyrics.rs`) with
-  unit tests next to it.
+- `src/pages/` — one file per page (12 pages: music,
+  notifications, devices, pen, timer, water, shortcuts, shelf,
+  clipboard, notes, camera, settings). Pure logic belongs in
+  testable helpers (see `src/state.rs`) with unit tests next
+  to it. See `docs/ARCHITECTURE.md`.
 
 ## Ground rules learned the hard way
 
@@ -55,11 +62,21 @@ runs `cargo test` + clippy natively in a `windows-latest` job.
   click-through window, not just the pill. Do not reintroduce it
   without a window-architecture change.
 - **Logging is privacy-bound.** Log operational facts and error
-  codes only — never notification text, lyrics queries, or paths
-  the user picked.
-- **Lyrics is the only network feature.** Keep it opt-out-able,
-  disclosed in the README, and treat LRCLIB responses as
-  untrusted input (the parser caps sizes; keep it that way).
+  codes only — never notification, clipboard, or note content,
+  and never paths the user picked.
+- **No network calls.** Brim makes none — no accounts, no
+  analytics, no telemetry. Any future network feature needs an
+  explicit opt-in, a README Privacy update, and untrusted-input
+  handling (size caps, strict parsing).
+- **Clipboard opt-out is absolute.** Content marked
+  do-not-store (`ExcludeClipboardContentFromMonitorProcessing`,
+  `CanIncludeInClipboardHistory` = 0, "Clipboard Viewer
+  Ignore") must never be captured, stored, or tombstoned, and
+  captured history must honour the retention setting (default
+  7 days). Deleted items leave hash-only tombstones.
+- **Camera/mic minimalism.** The camera runs only while the
+  Camera page is open; preview and photos are video-only. The
+  microphone may be opened only while recording video.
 - **Release artifacts are verified, not trusted.** Both exes must
   import only system DLLs; CI checks this because a stray
   `libunwind.dll` import once shipped in a release.

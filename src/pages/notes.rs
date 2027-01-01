@@ -1,8 +1,7 @@
 use crate::config::Config;
 use crate::icons;
 use crate::state::{
-    days_in_month, local_parts_to_unix, notes_sorted_by, now_unix, unix_to_local_parts,
-    weekday_sun0, Note,
+    days_in_month, local_parts_to_unix, now_unix, unix_to_local_parts, weekday_sun0, Note,
 };
 use crate::theme;
 use eframe::egui;
@@ -16,6 +15,14 @@ use eframe::egui;
 pub struct NotesState {
     pub notes: Vec<Note>,
     editor: Option<Editor>,
+    /// Cached display order (indices into `notes`) plus the
+    /// fingerprint it was computed for, so a frame neither
+    /// deep-clones nor re-sorts every note (audit M2). The
+    /// fingerprint covers exactly the fields the sort reads
+    /// (id, pinned, updated) plus the sort mode; title/body
+    /// edits cannot change the order.
+    sorted_cache: Vec<usize>,
+    sorted_key: u64,
 }
 
 struct Editor {
@@ -51,6 +58,8 @@ impl Default for NotesState {
         Self {
             notes: crate::config::NotesStore::load(),
             editor: None,
+            sorted_cache: Vec::new(),
+            sorted_key: 0,
         }
     }
 }
@@ -93,14 +102,58 @@ impl NotesState {
         }
         self.editor = Some(e);
     }
-    fn open_existing(&mut self, note: &Note) {
+    fn open_existing(&mut self, idx: usize) {
+        let Some(note) = self.notes.get(idx) else {
+            return;
+        };
         let mut e = editor_base(note.reminder_unix.unwrap_or(now_unix() + 3600));
         e.id = Some(note.id);
-        e.title = note.title.clone();
-        e.body = note.body.clone();
+        e.title.clone_from(&note.title);
+        e.body.clone_from(&note.body);
         e.pinned = note.pinned;
         e.keep_reminder = note.reminder_unix;
         self.editor = Some(e);
+    }
+
+    /// Display order for `mode` (same ordering as
+    /// `state::notes_sorted_by`): pinned first then newest
+    /// (0), newest (1), oldest (2). Indices, cached by a
+    /// fingerprint of the sort-relevant fields (audit M2).
+    /// Taken out with `mem::take` by the caller so the list
+    /// UI can borrow `notes` immutably while iterating.
+    fn sorted_indices(&mut self, mode: u32) -> Vec<usize> {
+        // FNV-1a over mode + (id, pinned, updated) per note.
+        let mut key: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            key ^= v;
+            key = key.wrapping_mul(0x100000001b3);
+        };
+        mix(mode as u64);
+        mix(self.notes.len() as u64);
+        for n in &self.notes {
+            mix(n.id);
+            mix(n.pinned as u64);
+            mix(n.updated_unix as u64);
+        }
+        if key != self.sorted_key || self.sorted_cache.len() != self.notes.len() {
+            let notes = &self.notes;
+            let mut order: Vec<usize> = (0..notes.len()).collect();
+            order.sort_by(|&a, &b| {
+                let (a, b) = (&notes[a], &notes[b]);
+                match mode {
+                    1 => b.updated_unix.cmp(&a.updated_unix).then(b.id.cmp(&a.id)),
+                    2 => a.updated_unix.cmp(&b.updated_unix).then(a.id.cmp(&b.id)),
+                    _ => b
+                        .pinned
+                        .cmp(&a.pinned)
+                        .then(b.updated_unix.cmp(&a.updated_unix))
+                        .then(b.id.cmp(&a.id)),
+                }
+            });
+            self.sorted_cache = order;
+            self.sorted_key = key;
+        }
+        std::mem::take(&mut self.sorted_cache)
     }
     pub fn take_due(&mut self, now: i64) -> Vec<(u64, String)> {
         let due = crate::state::notes_due(&self.notes, now);
@@ -191,9 +244,9 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
         return;
     }
 
-    let notes = notes_sorted_by(&state.notes, cfg.notes_sort);
+    let order = state.sorted_indices(cfg.notes_sort);
     let font = cfg.notes_font_size.clamp(11.0, 17.0);
-    let mut open_id: Option<u64> = None;
+    let mut open_idx: Option<usize> = None;
     let mut delete_id: Option<u64> = None;
     let mut pin_id: Option<u64> = None;
     egui::ScrollArea::vertical()
@@ -201,7 +254,8 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width() - 6.0);
-            for note in &notes {
+            for &note_idx in &order {
+                let note = &state.notes[note_idx];
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 66.0),
                     egui::Sense::click(),
@@ -241,18 +295,16 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                     card_accent,
                 );
                 let title = if note.title.trim().is_empty() {
-                    "Untitled".to_string()
+                    "Untitled"
                 } else {
-                    note.title.clone()
+                    note.title.as_str()
                 };
                 let sub = note
                     .body
                     .lines()
                     .map(|l| l.trim())
-                    .filter(|l| !l.is_empty())
-                    .take(1)
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
                 // Reminder shown as its own pill (below), not
                 // glued onto the body text.
                 let text_rect = egui::Rect::from_min_max(
@@ -266,7 +318,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                 );
                 text_ui.add(
                     egui::Label::new(
-                        egui::RichText::new(crate::arabic::shape(&title))
+                        egui::RichText::new(crate::arabic::shape(title))
                             .size(font)
                             .strong()
                             .color(theme::text()),
@@ -277,7 +329,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                 if !sub.is_empty() {
                     text_ui.add(
                         egui::Label::new(
-                            egui::RichText::new(crate::arabic::shape(&sub))
+                            egui::RichText::new(crate::arabic::shape(sub))
                                 .size((font - 1.0).max(10.0))
                                 .color(theme::text_dim()),
                         )
@@ -362,7 +414,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
                 } else if trash_resp.clicked() {
                     delete_id = Some(note.id);
                 } else if resp.clicked() {
-                    open_id = Some(note.id);
+                    open_idx = Some(note_idx);
                 }
                 ui.add_space(6.0);
             }
@@ -377,9 +429,13 @@ pub fn ui(ui: &mut egui::Ui, state: &mut NotesState, cfg: &Config, accent: egui:
         state.notes.retain(|n| n.id != id);
         state.save();
     }
-    if let Some(id) = open_id {
-        if let Some(note) = state.notes.iter().find(|n| n.id == id).cloned() {
-            state.open_existing(&note);
+    // Put the cached order back for the next frame. Note:
+    // pin/delete above may have changed the fingerprint,
+    // which the next sorted_indices call detects.
+    state.sorted_cache = order;
+    if delete_id.is_none() {
+        if let Some(idx) = open_idx {
+            state.open_existing(idx);
         }
     }
 }
@@ -1060,6 +1116,8 @@ mod tests {
         let mut state = NotesState {
             notes: vec![],
             editor: None,
+            sorted_cache: Vec::new(),
+            sorted_key: 0,
         };
         state.open_new(&cfg);
         let mut texts: Vec<(egui::Pos2, String)> = Vec::new();
@@ -1102,5 +1160,37 @@ mod tests {
                 "missing {want:?} in {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn sorted_indices_match_state_sort_and_cache() {
+        let mk = |id, pinned, updated_unix| Note {
+            id,
+            title: format!("n{id}"),
+            body: String::new(),
+            pinned,
+            reminder_unix: None,
+            updated_unix,
+        };
+        let mut state = NotesState {
+            notes: vec![mk(1, false, 100), mk(2, true, 50), mk(3, false, 200)],
+            editor: None,
+            sorted_cache: Vec::new(),
+            sorted_key: 0,
+        };
+        for mode in [0, 1, 2] {
+            let order = state.sorted_indices(mode);
+            let got: Vec<u64> = order.iter().map(|&i| state.notes[i].id).collect();
+            let want: Vec<u64> = crate::state::notes_sorted_by(&state.notes, mode)
+                .iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(got, want, "mode {mode}");
+            state.sorted_cache = order;
+        }
+        // Pinning changes the fingerprint -> order recomputed.
+        state.notes[0].pinned = true;
+        let order = state.sorted_indices(0);
+        assert_eq!(state.notes[order[0]].id, 1);
     }
 }

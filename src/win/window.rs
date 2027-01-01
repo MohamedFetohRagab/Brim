@@ -464,7 +464,7 @@ pub fn spawn_cursor_watcher(hwnd_raw: isize, ctx: eframe::egui::Context) {
             // Display metrics ~1x/s as a fallback for changes
             // that deliver no WM_DISPLAYCHANGE to this window
             // (e.g. while hidden).
-            if tick % 25 == 0 {
+            if tick.is_multiple_of(25) {
                 let now_sig = (screen_width(), screen_height(), dpi_scale().to_bits());
                 if now_sig != sig {
                     sig = now_sig;

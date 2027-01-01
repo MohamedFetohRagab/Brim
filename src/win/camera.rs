@@ -53,6 +53,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
     let mut photo_png = false;
     let mut video_quality = 0u32;
     let mut frames_seen = 0u64;
+    let mut frame_seq = 0u64;
     let mut frame_errors = 0u64;
     let mut status = String::new();
     let mut last_saved = String::new();
@@ -67,6 +68,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
     let publish = |tx: &SyncSender<CameraState>,
                    status: &str,
                    frame: Option<(u32, u32, Vec<u8>)>,
+                   frame_seq: u64,
                    recording: bool,
                    last_saved: &str,
                    important: bool|
@@ -74,6 +76,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
         let mut state = CameraState {
             status: status.to_string(),
             frame,
+            frame_seq,
             recording,
             last_saved: last_saved.to_string(),
         };
@@ -112,7 +115,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
                     continue;
                 }
                 status = "Starting camera…".into();
-                if !publish(&tx, &status, None, recording, &last_saved, true) {
+                if !publish(&tx, &status, None, frame_seq, recording, &last_saved, true) {
                     return "snapshot channel closed";
                 }
                 // Video-only: no microphone for preview.
@@ -133,7 +136,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
                         with_audio = false;
                     }
                 }
-                if !publish(&tx, &status, None, recording, &last_saved, true) {
+                if !publish(&tx, &status, None, frame_seq, recording, &last_saved, true) {
                     return "snapshot channel closed";
                 }
             }
@@ -154,7 +157,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
                 capture = None;
                 with_audio = false;
                 status = String::new();
-                if !publish(&tx, &status, None, recording, &last_saved, true) {
+                if !publish(&tx, &status, None, frame_seq, recording, &last_saved, true) {
                     return "snapshot channel closed";
                 }
             }
@@ -169,7 +172,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
                         }
                         Err(e) => status = format!("Photo failed: {e}"),
                     }
-                    if !publish(&tx, &status, None, recording, &last_saved, true) {
+                    if !publish(&tx, &status, None, frame_seq, recording, &last_saved, true) {
                         return "snapshot channel closed";
                     }
                 }
@@ -285,7 +288,7 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
                             }
                         }
                     }
-                    if !publish(&tx, &status, None, recording, &last_saved, true) {
+                    if !publish(&tx, &status, None, frame_seq, recording, &last_saved, true) {
                         return "snapshot channel closed";
                     }
                 }
@@ -313,13 +316,22 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
                                 status = "Camera on".into();
                             }
                         }
-                        if !publish(&tx, &status, Some(frame), recording, &last_saved, false) {
+                        frame_seq = frame_seq.wrapping_add(1);
+                        if !publish(
+                            &tx,
+                            &status,
+                            Some(frame),
+                            frame_seq,
+                            recording,
+                            &last_saved,
+                            false,
+                        ) {
                             return "snapshot channel closed";
                         }
                     }
                     Err(why) => {
                         frame_errors += 1;
-                        if frame_errors == 1 || frame_errors % 150 == 0 {
+                        if frame_errors == 1 || frame_errors.is_multiple_of(150) {
                             crate::log::error(&format!(
                                 "camera frame failed ({frame_errors}): {why}"
                             ));
@@ -328,7 +340,8 @@ fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'stat
                             status = format!(
                                     "Camera is on but no preview frames arrived ({why}). Try reopening this page."
                                 );
-                            if !publish(&tx, &status, None, recording, &last_saved, true) {
+                            if !publish(&tx, &status, None, frame_seq, recording, &last_saved, true)
+                            {
                                 return "snapshot channel closed";
                             }
                             frame_errors = 0;

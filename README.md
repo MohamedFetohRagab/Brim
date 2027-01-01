@@ -9,7 +9,8 @@
 <p align="center">
   A customizable Windows notch, built from scratch in Rust.<br>
   One small pill at the top of your screen for music, notifications,
-  devices, drawing, files, shortcuts, a timer, and more.
+  devices, drawing, files, shortcuts, a timer, clipboard history,
+  quick notes, a camera, and more — 12 pages in all.
 </p>
 
 <p align="center">
@@ -65,7 +66,8 @@ low memory use as the top priority.
   percentage where Windows reports it.
 - **Pen** — draw directly on your screen with a transparent
   full-screen overlay: colors, thickness, a big eraser that starts
-  at 100 px, right-drag to erase, Esc to exit.
+  at 100 px, right-drag to erase, a magnifier lens in the side
+  column, Esc or middle-click to exit.
 - **Shelf** — a safe for files: drag files in (up to 10 MB each,
   duplicates are refused), drag them back out to any folder or app.
 - **Apps** — your own shortcut grid with each program's real
@@ -74,15 +76,32 @@ low memory use as the top priority.
 - **Timer** — countdown timer, Pomodoro (25/5 and 50/10), and a
   stopwatch with laps; the collapsed pill shows the remaining time.
 - **Water** — a gentle drink-water reminder with snooze.
+- **Clipboard** — history of what you copy (text, images, files),
+  merged with Windows' own Win+V history where Windows allows
+  reading it: click an item to copy it back, pin favourites to
+  the top, trash or Clear All to delete. Content that password
+  managers mark do-not-store is never captured (see Privacy),
+  and captured history expires after a retention window you
+  choose (24 hours / 7 days / 30 days / forever; 7 days by
+  default, pinned items exempt).
+- **Notes** — quick notes with an in-page editor, pinning, and
+  reminders (presets or an exact day/time from a calendar
+  picker) that peek from the notch when due.
+- **Camera** — live preview with photo and video capture,
+  saved to `Pictures\Brim` by default (folder configurable in
+  Settings). The camera runs only while this page is open, and
+  the microphone is opened only while recording video — never
+  for preview or photos (see Privacy).
 - **HUD peeks** — volume, brightness, Caps/Num Lock, keyboard
   language, charger and low-battery, and microphone-in-use
   indicators slide down from the notch.
-- **Styles** — six looks for the whole notch: Classic Black,
-  Acrylic, Glass, Midnight Blue, Light, and Sunset, plus an
-  accent-color picker and adjustable panel width/height. Every
-  page can be shown or hidden. Glass/Acrylic are tinted,
-  translucent-looking palettes, not real backdrop blur: Windows'
-  DWM blur (Mica/Acrylic) paints over the whole transparent,
+- **Styles** — three looks for the whole notch: Dark, Tinted,
+  and Light, plus an accent-color picker and adjustable panel
+  width/height. Every page except Settings can be shown or
+  hidden, and a hidden page is fully off — its peeks and
+  reminders stop too. Tinted is a warm translucent-looking
+  palette, not real backdrop blur: Windows' DWM blur
+  (Mica/Acrylic) paints over the whole transparent,
   click-through window rectangle instead of just the pill, so it
   cannot be used here without changing the window architecture.
 - **Idle GIF** — upload your own GIF in Settings and it plays
@@ -126,9 +145,48 @@ Settings are stored in `%APPDATA%\Brim\brim.json`
 
 ## Privacy
 
-Brim is local-first. It reads Windows notifications, media
-sessions, and Bluetooth device state on your own machine: no
-accounts, no analytics, and no network calls at all.
+Brim is local-first: no accounts, no analytics, no telemetry,
+and **no network calls at all**. Everything below stays on
+your machine, under `%APPDATA%\Brim` unless noted.
+
+- **Notifications, media, Bluetooth** — read from Windows on
+  your machine to show the Notifications/Music/Devices pages
+  and HUD peeks. Notification text is never written to disk
+  or to the log.
+- **Clipboard** — when the Clipboard page is enabled, Brim
+  captures what you copy (text, images, file lists) into a
+  local history, merged with Windows' Win+V history where
+  Windows allows reading it. Content that other apps mark
+  do-not-store — password managers set
+  `ExcludeClipboardContentFromMonitorProcessing`,
+  `CanIncludeInClipboardHistory` = 0, or the legacy
+  "Clipboard Viewer Ignore" format — is **never captured,
+  stored, or remembered**. Captured history expires after the
+  retention window in Settings (24 hours / 7 days / 30 days /
+  forever; **7 days by default**, pinned items exempt).
+  Deleting an item leaves only a one-way hash tombstone so
+  Windows' history cannot resurrect it — the deleted content
+  itself is not kept. Turning the Clipboard page off stops
+  capture. Clipboard content is never logged.
+- **Camera and microphone** — the camera runs only while the
+  Camera page is open, under Windows' normal camera
+  permission. Preview and photos are **video-only: the
+  microphone is not opened**. The microphone is opened only
+  while you are recording video (and if it is denied, the
+  recording falls back to video-only). Photos and recordings
+  are saved to `Pictures\Brim` by default, or the folder you
+  pick in Settings; nothing is uploaded anywhere.
+- **Notes, shelf, settings** — notes and reminders, shelf file
+  copies (up to 10 MB each), pins, and settings persist in
+  `%APPDATA%\Brim` so they survive restarts. Uninstalling
+  removes them.
+- **Log** — `%APPDATA%\Brim\log.txt` records operational
+  facts only (startup, config/worker/registry errors, panics)
+  — never notification text, clipboard or note content, or
+  file paths you picked.
+
+See [SECURITY.md](SECURITY.md) for the security model and how
+to report a vulnerability.
 
 ## Troubleshooting
 
@@ -141,7 +199,7 @@ report.
 
 ## Performance
 
-- Single small native binary (~4.5 MB), no webview, no runtime
+- Single small native binary (~5 MB), no webview, no runtime
 - Repaints on demand instead of rendering constantly
 - Event-driven where Windows allows it, with light polling only
   as a fallback
@@ -178,37 +236,51 @@ an embedded exe icon.
 
 Every push also builds on GitHub Actions
 (`.github/workflows/build.yml`). The release packages are
-cross-compiled from Linux with llvm-mingw (mirroring the local
-verified build), gated by `cargo fmt --check`, clippy on the
-Windows target, `cargo audit`, and a check that neither exe
-imports a non-system DLL; the result is uploaded as
-`brim-windows.zip`, and pushing a `v*` tag publishes it as
-a GitHub Release. Unit tests cannot run on Linux (winit has no
-supported platform with this feature set), so a separate
-`windows-latest` job runs `cargo test` and clippy natively; it
-is advisory (`continue-on-error`) until its first green run
-proves native test linking works, since release packaging on a
-Windows runner failed before.
+cross-compiled from Linux with a checksum-verified llvm-mingw
+(mirroring the local verified build), gated by
+`cargo fmt --check`, `cargo audit` (dependency advisories), a
+check that neither exe imports a non-system DLL, and a size
+budget on `brim.exe`. Actions are pinned by commit SHA.
+Unit tests cannot run on Linux (winit has no supported
+platform with this feature set), so a `windows-latest` job
+runs `cargo test` natively, and another runs the built
+`brim.exe` through every page (`BRIM_SMOKE=1`), screenshots
+each one, and asserts the exit code is 0 and no shot is
+blank. A clippy job runs `--all-targets -- -D warnings` on
+the Windows target as a hard gate. Publishing a `v*` tag (or a
+manual dispatch) requires the build, clippy, audit, test, and smoke
+jobs to all pass, and the release includes `SHA256SUMS` for
+both zips.
 
 ### Source layout
 
 - `src/win/` — all Windows integration, split by responsibility:
   `window` (click-through, DPI), `media` (GSMTC sessions),
-  `notifications`, `devices` (Bluetooth), `system` (HUD peeks
-  poll), `tray`, `shell` (launch, installed apps, pickers),
-  `common` (shared helpers). Non-Windows builds get inert stubs
-  so `cargo check` works on Linux.
+  `notifications`, `devices` (Bluetooth), `clipboard`,
+  `camera`, `system` (HUD peeks poll), `tray`, `shell`
+  (launch, installed apps, pickers), `common` (shared
+  helpers). Non-Windows builds get inert stubs so
+  `cargo check` works on Linux.
 - `src/app.rs` + `src/app/` — the notch itself: `animation`
   (spring), `peeks` (peek/HUD types and gating), `pill`
   (outline/shoulder drawing).
-- `src/pages/` — one file per page (music, notifications,
-  devices, pen, shelf, shortcuts, timer, water, settings).
+- `src/pages/` — one file per page: music, notifications,
+  devices, pen, timer, water, shortcuts (Apps), shelf,
+  clipboard, notes, camera, settings (12 pages).
 - `src/state.rs`, `src/config.rs`, `src/theme.rs` — shared
-  state/pure logic, settings, styles/design tokens.
-- `src/arabic.rs`
-  (reshaping/bidi), `src/idle_gif.rs`, `src/log.rs` (file
-  logger), `src/pen_overlay.rs`, `src/bin/tiny-notch-setup.rs` (built as `brim-setup`)
-  (installer/uninstaller).
+  state/pure logic, settings and local stores, the three
+  styles/design tokens.
+- `src/arabic.rs` (reshaping/bidi), `src/idle_gif.rs`,
+  `src/log.rs` (file logger), `src/pen_overlay.rs`,
+  `src/magnifier_overlay.rs`, `src/addon.rs` (RustyFiles
+  add-on appearance), `src/icons.rs`/`src/icon_masks.rs`,
+  `src/fonts.rs`, and `src/bin/tiny-notch-setup.rs` (built as
+  `brim-setup`, the installer/uninstaller).
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it
+fits together, [docs/PLUGINS.md](docs/PLUGINS.md) for the
+(not yet implemented) plugin proposal, and
+[CONTRIBUTING.md](CONTRIBUTING.md) / [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 
@@ -223,6 +295,9 @@ Windows runner failed before.
   code or assets are used.
 - Built with [egui/eframe](https://github.com/emilk/egui) and the
   official [windows](https://github.com/microsoft/windows-rs) crate.
+- Some icons are [Lucide](https://github.com/lucide-icons/lucide)
+  icons (ISC license), rasterized as alpha masks — see
+  `assets/icons/README.md`.
 
 ## License
 

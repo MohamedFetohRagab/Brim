@@ -10,9 +10,11 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::time::{Duration, Instant};
 
 mod animation;
+mod nav;
 mod peeks;
 mod pill;
 use animation::Spring;
+use nav::{nav_key_action, nav_row, nav_target_index, NavAction};
 use peeks::Peek;
 use pill::{draw_pill, shoulder_w};
 
@@ -105,6 +107,16 @@ pub struct NotchApp {
     pill_rect: egui::Rect,
     /// Animated nav-button widths (fit-content active pill).
     nav_widths: HashMap<Page, f32>,
+    /// Esc collapsed the notch: don't let hover-dwell reopen
+    /// it until the mouse has left once (audit H11).
+    esc_suppress: bool,
+    /// Page whose nav pill should take keyboard focus next
+    /// frame (set by keyboard page switching, audit H11).
+    nav_focus_page: Option<Page>,
+    /// Nav pill widget ids from the last render, so the
+    /// keyboard handler can tell nav focus from text/slider
+    /// focus (which owns arrows/numbers itself).
+    nav_ids: Vec<(Page, egui::Id)>,
     /// Auto-hide (Notchi-style): 1.0 = fully slid down/visible,
     /// 0.0 = retracted into the top edge leaving a 3px sliver.
     slide: Spring,
@@ -399,6 +411,9 @@ impl NotchApp {
                 egui::vec2(theme::COLLAPSED_W, theme::COLLAPSED_H),
             ),
             nav_widths: HashMap::new(),
+            esc_suppress: false,
+            nav_focus_page: None,
+            nav_ids: Vec::new(),
             slide: Spring::new(1.0),
             revealed: true,
             last_activity: Instant::now(),
@@ -481,6 +496,95 @@ impl NotchApp {
         }
         v.push(Page::Settings);
         v
+    }
+
+    /// Switch the open page with its worker-refresh side
+    /// effects. One path for nav clicks and keyboard
+    /// switching (audit H11) so they cannot drift apart.
+    fn switch_page(&mut self, page: Page) {
+        if self.page == page {
+            return;
+        }
+        self.page = page;
+        if page == Page::Devices {
+            self.send_device_cmd(DeviceCmd::Refresh);
+        }
+        if page == Page::Clipboard {
+            let _ = self.clip_cmd.send(ClipCmd::Refresh);
+        }
+        self.page_changed_at = Instant::now();
+        self.force_open_until = None;
+    }
+
+    /// Keyboard page switching + Esc collapse while expanded
+    /// (audit H11). Runs after the page/nav render so focus
+    /// state is fresh. Text fields and sliders own
+    /// arrows/numbers while focused (only nav focus, or no
+    /// focus, switches pages); the notes editor owns Esc.
+    /// Note: keys only arrive once the window has keyboard
+    /// focus (click a control first, which already activates
+    /// the window via set_keyboard_wanted); a global hotkey
+    /// to open from collapsed is win/-side work, not done here.
+    fn handle_keyboard(&mut self, ctx: &egui::Context, editor_open: bool, tool_active: bool) {
+        if !self.expanded || self.hidden || tool_active || self.smoke_start.is_some() {
+            return;
+        }
+        let action = ctx.input(|i| {
+            [
+                egui::Key::Escape,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowRight,
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+                egui::Key::Num0,
+            ]
+            .into_iter()
+            .find(|key| i.key_pressed(*key))
+            .and_then(|key| nav_key_action(key, i.modifiers))
+        });
+        let Some(action) = action else { return };
+        match action {
+            NavAction::Collapse => {
+                if editor_open {
+                    return;
+                }
+                self.expanded = false;
+                self.force_open_until = None;
+                self.hover_since = None;
+                self.esc_suppress = true;
+                if let Some(focused) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(focused));
+                }
+            }
+            NavAction::Prev | NavAction::Next | NavAction::Index(_) => {
+                if editor_open {
+                    return;
+                }
+                let focused = ctx.memory(|m| m.focused());
+                let nav_focused =
+                    focused.is_some_and(|id| self.nav_ids.iter().any(|(_, nav_id)| *nav_id == id));
+                if focused.is_some() && !nav_focused {
+                    return;
+                }
+                let pages = self.visible_pages();
+                let current = pages.iter().position(|page| *page == self.page);
+                let Some(target) = nav_target_index(action, current, pages.len()) else {
+                    return;
+                };
+                let page = pages[target];
+                self.switch_page(page);
+                // Focus follows the page so the focus ring and
+                // screen reader land on the new active pill.
+                self.nav_focus_page = Some(page);
+            }
+        }
     }
 
     /// Disabled page = fully gone (user request 27 Dec): no
@@ -1284,8 +1388,7 @@ impl eframe::App for NotchApp {
         if self.idle_gif_loaded_version != Some(self.cfg.idle_gif_version) {
             self.idle_gif_loaded_version = Some(self.cfg.idle_gif_version);
             self.idle_gif = crate::config::idle_gif_path(&self.cfg)
-                .and_then(|path| std::fs::read(path).ok())
-                .and_then(|bytes| crate::idle_gif::load_idle_gif(ctx, &bytes).ok());
+                .and_then(|path| crate::idle_gif::load_idle_gif_file(ctx, &path).ok());
         }
         if let Some((_, until)) = &self.peek {
             if Instant::now() >= *until {
@@ -1346,12 +1449,25 @@ impl eframe::App for NotchApp {
             .leave_since
             .map(|t| t.elapsed() >= Duration::from_millis(350))
             .unwrap_or(false);
+        if !hovering {
+            // Mouse left: Esc suppression ends, next hover
+            // opens normally again.
+            self.esc_suppress = false;
+        }
+        // Keyboard session: nav focus keeps the notch open
+        // when the mouse leaves (Esc ends it, surrendering
+        // focus). Without this a keyboard-only user is
+        // collapsed 350ms after the pointer drifts away.
+        let nav_focused = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| self.nav_ids.iter().any(|(_, nav_id)| *nav_id == id));
         if self.smoke_start.is_some() {
             self.expanded = true;
             self.revealed = true;
-        } else if self.force_open_until.is_some() || (hovering && dwell_done) {
+        } else if self.force_open_until.is_some() || (hovering && dwell_done && !self.esc_suppress)
+        {
             self.expanded = true;
-        } else if !hovering && leave_done {
+        } else if !hovering && leave_done && !nav_focused {
             self.expanded = false;
         }
 
@@ -1604,6 +1720,10 @@ impl eframe::App for NotchApp {
                     ui.set_opacity(1.0);
                 }
             });
+
+        // Keyboard switching/Esc (audit H11), after rendering
+        // so nav ids and focus state are from this frame.
+        self.handle_keyboard(ctx, editor_open, tool_active);
 
         // Idle repaint policy (audit P-2, see
         // state::repaint_delay_ms): collapsed idle sleeps to
@@ -2217,123 +2337,20 @@ impl NotchApp {
         self.nav_ui(ui, &pages, accent);
     }
 
-    /// Bottom icon-pill navigation. v9 fit-content: the ACTIVE
-    /// button hugs its icon+label (measured, not a fixed 96px),
-    /// inactive buttons are compact icon-only; widths spring
-    /// between states on switch. The notch/page size itself is
-    /// fixed — fit-content is the button, per user correction.
+    /// Bottom icon-pill navigation (see nav_row/nav_layout).
     fn nav_ui(&mut self, ui: &mut egui::Ui, pages: &[Page], accent: egui::Color32) {
-        let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
-        // Measure fit-content target widths first.
-        let mut targets: Vec<(Page, f32, f32)> = Vec::new(); // page, target, label_w
-        for page in pages {
-            let label_w = ui
-                .painter()
-                .layout_no_wrap(
-                    page.label().to_owned(),
-                    egui::FontId::proportional(12.5),
-                    theme::text(),
-                )
-                .size()
-                .x;
-            // With 10 pages (Clipboard added) inactive pills
-            // shrink a touch so the row still fits 440px.
-            let inactive_w = if pages.len() > 11 {
-                24.0
-            } else if pages.len() > 10 {
-                27.0
-            } else if pages.len() > 9 {
-                30.0
-            } else {
-                32.0
-            };
-            let target = if self.page == *page {
-                // pad 12 + icon 17 + gap 6 + label + pad 12
-                47.0 + label_w
-            } else {
-                inactive_w
-            };
-            targets.push((*page, target, label_w));
+        let out = nav_row(
+            ui,
+            pages,
+            self.page,
+            &mut self.nav_widths,
+            accent,
+            self.nav_focus_page.take(),
+        );
+        self.nav_ids = out.ids;
+        if let Some(page) = out.chosen {
+            self.switch_page(page);
         }
-        // Animate current widths toward targets.
-        let mut animating = false;
-        for (page, target, _) in &targets {
-            let cur = self.nav_widths.entry(*page).or_insert(*target);
-            let next = *cur + (*target - *cur) * (1.0 - (-14.0 * dt).exp());
-            if (next - *target).abs() < 0.4 {
-                *cur = *target;
-            } else {
-                *cur = next;
-                animating = true;
-            }
-        }
-        if animating {
-            ui.ctx().request_repaint();
-        }
-        let widths: Vec<f32> = targets
-            .iter()
-            .map(|(p, _, _)| self.nav_widths.get(p).copied().unwrap_or(36.0))
-            .collect();
-        ui.horizontal(|ui| {
-            let spacing = if pages.len() > 9 { 2.0 } else { 3.0 };
-            ui.spacing_mut().item_spacing.x = spacing;
-            let est_w: f32 = widths.iter().sum::<f32>() + (pages.len() as f32 - 1.0) * spacing;
-            ui.add_space(((ui.available_width() - est_w) / 2.0).max(0.0));
-            for (i, page) in pages.iter().enumerate() {
-                let selected = self.page == *page;
-                let label_w = targets[i].2;
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(widths[i], 32.0), egui::Sense::click());
-                let hover = ui.ctx().animate_bool(resp.id.with("h"), resp.hovered());
-                let fill = if selected {
-                    accent.gamma_multiply(0.22)
-                } else {
-                    theme::card().gamma_multiply(0.4 + hover * 0.9)
-                };
-                ui.painter().rect_filled(rect, 16.0, fill);
-                let fg = if selected { accent } else { theme::text_dim() };
-                if selected {
-                    // Icon+label group centered in the fit pill;
-                    // label fades in as the pill grows.
-                    let group_w = 17.0 + 6.0 + label_w;
-                    let start_x = rect.center().x - group_w / 2.0;
-                    icons::draw(
-                        ui.painter(),
-                        egui::pos2(start_x + 8.5, rect.center().y),
-                        page.icon(),
-                        17.0,
-                        fg,
-                    );
-                    let grow =
-                        ((widths[i] - 32.0) / (targets[i].1 - 32.0).max(1.0)).clamp(0.0, 1.0);
-                    ui.painter().text(
-                        egui::pos2(start_x + 23.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        page.label(),
-                        egui::FontId::proportional(12.5),
-                        fg.gamma_multiply(grow),
-                    );
-                } else {
-                    icons::draw(ui.painter(), rect.center(), page.icon(), 18.0, fg);
-                }
-                // No hover tooltip: egui draws it below the
-                // nav, outside the notch, where it looked
-                // broken (1 Jan 2027). The selected pill
-                // already shows the page label.
-                let resp = theme::pointer(resp);
-                if resp.clicked() && !selected {
-                    self.page = *page;
-                    if *page == Page::Devices {
-                        self.send_device_cmd(DeviceCmd::Refresh);
-                    }
-                    if *page == Page::Clipboard {
-                        let _ = self.clip_cmd.send(ClipCmd::Refresh);
-                    }
-                    self.page_changed_at = Instant::now();
-                    self.force_open_until = None;
-                }
-            }
-        });
     }
 }
 

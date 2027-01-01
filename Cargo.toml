@@ -16,7 +16,9 @@ name = "brim-setup"
 path = "src/bin/tiny-notch-setup.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+# accesskit: screen-reader support (audit H11); widget names
+# are registered in theme.rs components and the nav (app.rs).
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }

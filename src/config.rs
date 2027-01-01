@@ -245,10 +245,7 @@ impl PenState {
         config_dir().join("pen-state.json")
     }
     pub fn load() -> Self {
-        let mut state: Self = std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut state: Self = crate::persist::load_json(&Self::path());
         state.width = state.width.clamp(1.0, 16.0);
         state.eraser_size = state.eraser_size.clamp(20.0, 200.0);
         state
@@ -263,16 +260,7 @@ impl PenState {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)
+        crate::persist::save_json(&path, self)
     }
 }
 
@@ -293,30 +281,13 @@ impl ClipboardPins {
         config_dir().join("clipboard-pins.json")
     }
     pub fn load() -> Self {
-        let mut pins: Self = std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut pins: Self = crate::persist::load_json(&Self::path());
         pins.keys.truncate(50);
         pins
     }
     pub fn save(&self) {
         let path = Self::path();
-        let write = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let text = serde_json::to_string_pretty(self)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let tmp = path.with_extension("json.tmp");
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(text.as_bytes())?;
-                f.sync_all()?;
-            }
-            std::fs::rename(&tmp, &path)
-        })();
+        let write = crate::persist::save_json(&path, self);
         if let Err(e) = write {
             crate::log::error(&format!("clipboard pins save failed: {e}"));
         }
@@ -517,18 +488,7 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-        }
-        // rename is atomic on the same volume (Windows
-        // MoveFileEx with REPLACE_EXISTING via std).
-        std::fs::rename(&tmp, &path)
+        crate::persist::save_json(&path, self)
     }
 }
 
@@ -691,21 +651,7 @@ impl ClipboardHistory {
         }
         let history = Self { entries: stored };
         let path = Self::path();
-        let write = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let text = serde_json::to_string(&history)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let tmp = path.with_extension("json.tmp");
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(text.as_bytes())?;
-                f.sync_all()?;
-            }
-            std::fs::rename(&tmp, &path)
-        })();
+        let write = crate::persist::save_json(&path, &history);
         if let Err(e) = write {
             crate::log::error(&format!("clipboard history save failed: {e}"));
         }
@@ -803,21 +749,7 @@ impl ClipboardDeleted {
                 .collect(),
         };
         let path = Self::path();
-        let write = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let text = serde_json::to_string(&stored)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let tmp = path.with_extension("json.tmp");
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(text.as_bytes())?;
-                f.sync_all()?;
-            }
-            std::fs::rename(&tmp, &path)
-        })();
+        let write = crate::persist::save_json(&path, &stored);
         if let Err(e) = write {
             crate::log::error(&format!("clipboard deleted save failed: {e}"));
         }
@@ -880,21 +812,7 @@ impl NotesStore {
                 .collect(),
         };
         let path = Self::path();
-        let write = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let text = serde_json::to_string_pretty(&stored)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let tmp = path.with_extension("json.tmp");
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(text.as_bytes())?;
-                f.sync_all()?;
-            }
-            std::fs::rename(&tmp, &path)
-        })();
+        let write = crate::persist::save_json(&path, &stored);
         if let Err(e) = write {
             crate::log::error(&format!("notes save failed: {e}"));
         }

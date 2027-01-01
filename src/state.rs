@@ -35,7 +35,15 @@ pub struct MediaState {
     pub album: String,
     pub source_app: String,
     pub playing: bool,
-    pub thumbnail_png: Option<Vec<u8>>,
+    /// Album-art bytes, shared (cloning a snapshot is a
+    /// refcount bump, never a copy of up to ~4 MB). The
+    /// media worker includes the payload ONLY in the first
+    /// snapshot that carries a new `thumbnail_revision`
+    /// (audit H5/H8); later snapshots for the same revision
+    /// carry `None`, so consumers must decode/cache on the
+    /// revision change and must not expect the bytes to be
+    /// re-sent every poll.
+    pub thumbnail_png: Option<std::sync::Arc<[u8]>>,
     pub thumbnail_key: String,
     /// v20: monotonically increasing token for the current
     /// track. A thumbnail fetch started for an older generation
@@ -88,6 +96,35 @@ pub struct DeviceItem {
     pub name: String,
     pub kind: String, // "Bluetooth" / "Bluetooth LE"
     pub battery: Option<u8>,
+}
+
+/// How long a successful BLE GATT battery reading is reused
+/// before the device is asked again (audit H7). Battery
+/// level changes slowly; re-connecting over GATT every
+/// devices poll wakes peripherals for no benefit.
+pub const GATT_BATTERY_TTL_SECS: u64 = 300;
+
+/// Delay before retrying a BLE GATT battery read after
+/// `failures` consecutive failures (audit H7): 30 s,
+/// doubling per failure, capped at 15 min. A hung/asleep
+/// device must not be re-connected on every poll.
+pub fn gatt_failure_backoff_secs(failures: u32) -> u64 {
+    if failures == 0 {
+        return 0;
+    }
+    let shift = (failures - 1).min(5);
+    30u64.saturating_mul(1u64 << shift).min(900)
+}
+
+/// Whether a media snapshot must carry the album-art
+/// payload: only when it introduces a revision the UI has
+/// not been sent yet (audit H5/H8). `sent_revision` is the
+/// last revision whose payload was actually delivered to
+/// the snapshot channel (not merely queued/dropped), so a
+/// dropped snapshot is retried on the next poll instead of
+/// losing the art until the track changes.
+pub fn art_payload_due(revision: u64, sent_revision: u64) -> bool {
+    revision != 0 && revision != sent_revision
 }
 
 #[derive(Clone)]
@@ -249,6 +286,7 @@ pub fn clip_is_pinned(item: &ClipItem, pins: &[String]) -> bool {
 /// Pinned first (in pin order is overkill — history order
 /// within each group), then the rest newest-first as Windows
 /// returned them. Pure + unit-tested.
+#[cfg(test)]
 pub fn clip_sorted(items: &[ClipItem], pins: &[String]) -> Vec<ClipItem> {
     let mut pinned: Vec<ClipItem> = Vec::new();
     let mut rest: Vec<ClipItem> = Vec::new();
@@ -900,6 +938,11 @@ pub fn alarm_chime_wav() -> Vec<u8> {
 pub struct CameraState {
     pub status: String,
     pub frame: Option<(u32, u32, Vec<u8>)>,
+    /// Sequence number of `frame`, incremented by the worker
+    /// for every newly grabbed preview frame (audit M3).
+    /// Status-only snapshots keep the last frame's seq, so
+    /// the page uploads to the GPU only when this changes.
+    pub frame_seq: u64,
     pub recording: bool,
     pub last_saved: String,
 }
@@ -978,7 +1021,7 @@ pub fn frame_to_rgba(
                 "YUY2" => {
                     let i = sy * stride + (sx / 2) * 4;
                     let px = raw.get(i..i + 4)?;
-                    let y = if sx % 2 == 0 { px[0] } else { px[2] } as f32;
+                    let y = if sx.is_multiple_of(2) { px[0] } else { px[2] } as f32;
                     yuv(y, px[1] as f32, px[3] as f32)
                 }
                 "GRAY8" => {
@@ -1274,6 +1317,27 @@ mod art_logic_tests {
         assert_ne!(r1, r2);
         // Same bytes again: no churn.
         assert_eq!(t.accept(g, "song-b", b"real-song-b-art"), None);
+    }
+
+    #[test]
+    fn art_payload_only_on_new_revision() {
+        assert!(!art_payload_due(0, 0)); // no art yet
+        assert!(art_payload_due(7, 0)); // first delivery
+        assert!(!art_payload_due(7, 7)); // already delivered
+        assert!(art_payload_due(9, 7)); // corrected art
+                                        // Dropped snapshot: sent_revision was not advanced,
+                                        // so the payload is due again next poll.
+        assert!(art_payload_due(7, 0));
+    }
+
+    #[test]
+    fn gatt_backoff_doubles_and_caps() {
+        assert_eq!(gatt_failure_backoff_secs(0), 0);
+        assert_eq!(gatt_failure_backoff_secs(1), 30);
+        assert_eq!(gatt_failure_backoff_secs(2), 60);
+        assert_eq!(gatt_failure_backoff_secs(3), 120);
+        assert_eq!(gatt_failure_backoff_secs(6), 900);
+        assert_eq!(gatt_failure_backoff_secs(100), 900);
     }
 }
 
@@ -1584,7 +1648,7 @@ mod tombstone_and_tool_tests {
             image_png: None,
         }];
         assert!(clip_is_tombstoned_item(&tombs, &winrt[0]));
-        assert!(clip_merge_filtered(&[clip.clone()], &winrt, &tombs).is_empty());
+        assert!(clip_merge_filtered(std::slice::from_ref(&clip), &winrt, &tombs).is_empty());
         // Other content unaffected.
         let other = text_clip("something else");
         assert!(!clip_is_tombstoned_captured(&tombs, &other));
@@ -1876,7 +1940,9 @@ mod note_tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert!(wav.len() > 44 + 22050);
         let peak = wav[44..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
             .max()
             .unwrap();
