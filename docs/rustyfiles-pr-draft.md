@@ -22,14 +22,14 @@ rustyfiles as my full Windows shell and built Brim to sit alongside it.
 ### Release chain
 
 - Source: https://github.com/MohamedFetohRagab/Brim
-- Licence: MIT — https://github.com/MohamedFetohRagab/Brim/blob/v1.0.1/LICENSE
-- Tag: `v1.0.1` — <PLACEHOLDER: tag URL>
+- Licence: MIT — https://github.com/MohamedFetohRagab/Brim/blob/v1.0.2/LICENSE
+- Tag: `v1.0.2` — <PLACEHOLDER: tag URL>
 - Public CI run that built and published the release:
   <PLACEHOLDER: Actions run URL> (build, clippy, audit, Windows tests
   and a real-Windows smoke cycle all green; the release assets were
   attached by `github-actions[bot]`, nothing hand-uploaded)
 - Release: <PLACEHOLDER: release URL>
-- Package: `brim-1.0.1-x64.zip`, containing `brim.exe` at the ZIP root
+- Package: `brim-1.0.2-x64.zip`, containing `brim.exe` at the ZIP root
   (plus README beside it)
   - size: <PLACEHOLDER: exact byte count of the released ZIP>
   - sha256: <PLACEHOLDER: 64 hex digits, computed on the released ZIP>
@@ -112,7 +112,7 @@ Tested on Windows <PLACEHOLDER: Windows version/build>:
 
 - [ ] Install from the add-on store (or local manifest): package
       downloads, hash verifies, `brim.exe` extracted under
-      `<root>\brim\1.0.1\`
+      `<root>\brim\1.0.2\`
 - [ ] Open, then Open again while running (single instance)
 - [ ] Direct launch with no arguments
 - [ ] Live look change: switch rustyfiles theme/accent while Brim is

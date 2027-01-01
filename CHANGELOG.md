@@ -3,6 +3,14 @@
 All notable changes to Brim. Versions were built and tested
 iteratively on a real Windows machine.
 
+## 1.0.2 — 2027-01-01
+
+- Fix: Start with Windows sign-in entry is rewritten to the
+  current brim.exe path at startup when it is enabled, so an
+  add-on update (rustyfiles removes the previous version's
+  folder) no longer leaves sign-in pointing at a gone file.
+  Never enables the entry when it is off.
+
 ## 1.0.1 — 2027-01-01
 
 - Pages can be drag-reordered in Settings (grip handle or

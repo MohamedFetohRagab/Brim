@@ -52,6 +52,27 @@ pub fn run_uninstall() {
     stop_running_copy();
 }
 
+/// Whether the sign-in entry should be rewritten to the
+/// current exe path at startup. rustyfiles keeps each add-on
+/// version in its own folder and removes the old one on
+/// update, so an entry written by a previous version points
+/// at a file that no longer exists. Rewrite only when Start
+/// with Windows is already on — enabled in config, or an
+/// entry already present (e.g. written by the installer) —
+/// and never create one when it is off.
+pub fn should_refresh_signin(config_enabled: bool, entry_present: bool) -> bool {
+    config_enabled || entry_present
+}
+
+/// Startup repair for the stale sign-in path above.
+/// Idempotent: writing the same current-exe value again is
+/// harmless. Call only after `--uninstall` is handled.
+pub fn refresh_signin_entry(config_enabled: bool) {
+    if should_refresh_signin(config_enabled, crate::win::start_with_windows_enabled()) {
+        crate::win::set_start_with_windows(true);
+    }
+}
+
 #[cfg(windows)]
 fn stop_running_copy() {
     // Kill other brim.exe processes, never ourselves.
@@ -179,6 +200,18 @@ mod tests {
         assert_eq!(l.lang.as_deref(), Some("ar"));
         assert!(!l.uninstall);
         assert!(parse_args(["--uninstall".into()]).uninstall);
+    }
+    #[test]
+    fn signin_refresh_only_when_already_enabled() {
+        // Enabled in config: rewrite (repairs a stale path
+        // left by a removed previous-version folder).
+        assert!(should_refresh_signin(true, true));
+        assert!(should_refresh_signin(true, false));
+        // Entry present but config off (installer wrote it):
+        // rewriting an existing entry enables nothing new.
+        assert!(should_refresh_signin(false, true));
+        // Off everywhere: never create the entry.
+        assert!(!should_refresh_signin(false, false));
     }
     #[test]
     fn look_parse() {

@@ -42,6 +42,10 @@ fn main() -> eframe::Result {
         addon::run_uninstall();
         return Ok(());
     }
+    // Repair a sign-in entry left pointing at a previous
+    // version's folder (rustyfiles removes it on update).
+    // Only rewrites when Start with Windows is already on.
+    addon::refresh_signin_entry(config::Config::load().start_with_windows);
     log::info(&format!("Brim {} starting", env!("CARGO_PKG_VERSION")));
     if win::already_running() {
         log::info("another instance is already running; exiting");
