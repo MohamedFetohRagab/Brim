@@ -243,7 +243,7 @@ jobs:
           # Artifact dirs first: even an early failure below
           # leaves something to upload and read.
           New-Item -ItemType Directory -Force shots,markers | Out-Null
-          $pages = @("music","notifications","devices","pen","timer","water","apps","shelf","clipboard","notes","camera","capsule","settings")
+          $pages = @("music","notifications","capsule","devices","pen","timer","water","apps","shelf","clipboard","notes","camera","settings")
           $brimLog = Join-Path $env:APPDATA "Brim\log.txt"
           $script:proc = $null
           function Save-Diagnostics([string]$why) {
