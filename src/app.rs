@@ -28,6 +28,10 @@ pub struct NotchApp {
     leave_since: Option<Instant>,
     expanded: bool,
     smoke_start: Option<Instant>,
+    smoke_dir: Option<std::path::PathBuf>,
+    smoke_idx: usize,
+    smoke_page_at: Option<Instant>,
+    smoke_marker_done: bool,
     force_open_until: Option<Instant>,
     hidden: bool,
     peek: Option<(Peek, Instant)>,
@@ -242,6 +246,10 @@ impl NotchApp {
             leave_since: None,
             expanded: false,
             smoke_start: std::env::var_os("BRIM_SMOKE").map(|_| Instant::now()),
+            smoke_dir: std::env::var_os("BRIM_SMOKE_DIR").map(std::path::PathBuf::from),
+            smoke_idx: 0,
+            smoke_page_at: None,
+            smoke_marker_done: false,
             force_open_until: None,
             hidden: false,
             peek: None,
@@ -853,23 +861,65 @@ impl eframe::App for NotchApp {
         // CI smoke mode (BRIM_SMOKE=1): force expanded and
         // cycle every page 1.4s so windows-latest screenshots
         // show real pages; exit after one full cycle.
-        if let Some(start) = self.smoke_start {
-            let pages = self.visible_pages();
-            let idx = (start.elapsed().as_millis() / 1400) as usize;
-            if idx >= pages.len() {
+        if self.smoke_start.is_some() {
+            // All 12 pages regardless of saved config, 4s dwell
+            // each. After 1s (springs settled) write a marker
+            // file; CI waits for it, screenshots, no timing race.
+            // Hover-collapse below is overridden for smoke.
+            let pages = [
+                Page::Music,
+                Page::Notifications,
+                Page::Devices,
+                Page::Pen,
+                Page::Timer,
+                Page::Water,
+                Page::Shortcuts,
+                Page::Shelf,
+                Page::Clipboard,
+                Page::Notes,
+                Page::Camera,
+                Page::Settings,
+            ];
+            if self.smoke_idx >= pages.len() {
+                if let Some(dir) = &self.smoke_dir {
+                    let _ = std::fs::write(dir.join("done.ready"), "done");
+                }
                 crate::log::info("smoke cycle complete; exiting");
                 std::process::exit(0);
             }
             self.expanded = true;
             self.revealed = true;
             self.manual_retract = false;
+            self.hidden = false;
+            self.peek = None;
             self.last_activity = Instant::now();
-            if self.page != pages[idx] {
-                self.page = pages[idx];
+            self.force_open_until = Some(Instant::now() + Duration::from_secs(5));
+            if self.page != pages[self.smoke_idx] || self.smoke_page_at.is_none() {
+                self.page = pages[self.smoke_idx];
                 self.page_changed_at = Instant::now();
-                crate::log::info(&format!("smoke page {}", pages[idx].label()));
+                self.smoke_page_at = Some(Instant::now());
+                self.smoke_marker_done = false;
+                crate::log::info(&format!("smoke page {}", pages[self.smoke_idx].label()));
             }
-            ctx.request_repaint_after(Duration::from_millis(100));
+            if let Some(at) = self.smoke_page_at {
+                if !self.smoke_marker_done && at.elapsed() >= Duration::from_millis(1000) {
+                    self.smoke_marker_done = true;
+                    if let Some(dir) = &self.smoke_dir {
+                        let name = format!(
+                            "{:02}-{}.ready",
+                            self.smoke_idx,
+                            pages[self.smoke_idx].label().to_lowercase()
+                        );
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::fs::write(dir.join(name), "ready");
+                    }
+                }
+                if at.elapsed() >= Duration::from_millis(4000) {
+                    self.smoke_idx += 1;
+                    self.smoke_page_at = None;
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.cfg.show_shelf && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             self.page = Page::Shelf;
@@ -1151,7 +1201,10 @@ impl eframe::App for NotchApp {
             .leave_since
             .map(|t| t.elapsed() >= Duration::from_millis(350))
             .unwrap_or(false);
-        if self.force_open_until.is_some() || (hovering && dwell_done) {
+        if self.smoke_start.is_some() {
+            self.expanded = true;
+            self.revealed = true;
+        } else if self.force_open_until.is_some() || (hovering && dwell_done) {
             self.expanded = true;
         } else if !hovering && leave_done {
             self.expanded = false;
