@@ -22,6 +22,12 @@ env:
   # Size budget for brim.exe: ~5.22 MB at 1.0.0, fail above
   # roughly +10% so size creep is a deliberate decision.
   BRIM_EXE_MAX_BYTES: "5750000"
+  # Mesa llvmpipe (software OpenGL) for the smoke job only:
+  # windows-latest has no GPU and its inbox opengl32 is GL 1.1,
+  # so egui_glow dies at startup ("requires opengl 2.0+").
+  # Pinned mmozeiko/build-mesa release + asset digest.
+  MESA_VERSION: "26.3.3"
+  MESA_SHA256: "4c4480b7378bc82658dcc7c78a8e0a2cff74490f7738e06771678b3f897fae47"
 
 jobs:
   build-windows:
@@ -171,7 +177,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable branch, pinned
         with:
           toolchain: stable
-      - run: cargo test --locked --bin brim
+      # Tee full output to a file + artifact: run 34 failed
+      # exit 1 with no readable log, so failures must leave
+      # the failing test names behind as an artifact.
+      - name: Cargo test
+        shell: pwsh
+        run: |
+          cargo test --locked --bin brim -- --nocapture 2>&1 |
+            Tee-Object test-output.txt
+          exit $LASTEXITCODE
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: brim-test-output
+          path: test-output.txt
+          if-no-files-found: warn
 
   smoke-windows:
     # Real-Windows smoke test: run the CI-built brim.exe on a
@@ -195,6 +216,25 @@ jobs:
       - name: Unpack
         shell: pwsh
         run: Expand-Archive brim-windows.zip -DestinationPath app -Force
+      # Software OpenGL: windows-latest inbox opengl32 is
+      # GL 1.1 and egui_glow requires 2.0+, so Brim exited at
+      # startup in run 34. Drop Mesa llvmpipe's opengl32.dll
+      # (+ gallium megadriver) beside brim.exe; app-local DLL
+      # search picks it up. Smoke-only, never shipped.
+      - name: Install Mesa llvmpipe (software OpenGL)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mmozeiko/build-mesa/releases/download/$env:MESA_VERSION/mesa-llvmpipe-x64-$env:MESA_VERSION.7z"
+          Invoke-WebRequest $url -OutFile mesa.7z
+          $hash = (Get-FileHash mesa.7z -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MESA_SHA256) { throw "Mesa checksum mismatch: $hash" }
+          7z x mesa.7z -omesa -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z extract failed" }
+          $dlls = Get-ChildItem mesa -Recurse -Filter *.dll
+          if (-not ($dlls.Name -contains 'opengl32.dll')) { throw "opengl32.dll not in Mesa package" }
+          $dlls | ForEach-Object { Copy-Item $_.FullName app\ -Force; Write-Host "mesa dll: $($_.Name)" }
+          "GALLIUM_DRIVER=llvmpipe" >> $env:GITHUB_ENV
+          "LIBGL_ALWAYS_SOFTWARE=1" >> $env:GITHUB_ENV
       - name: Run Brim smoke cycle + screenshots
         shell: pwsh
         timeout-minutes: 6
