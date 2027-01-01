@@ -82,15 +82,15 @@ pub(crate) struct NavLayout {
 /// width = panel width - 2*PAD, so 324..=524 for the
 /// 360..=560 panel range), for any active page/label.
 ///
-/// The old fixed arithmetic overflowed: 12 pages with
-/// "Notifications" active needed ~418px in 404px at the
-/// default size, and even "Music" overflowed at 360px.
-/// Shrink order here: inactive pills 24 -> 23, then active
-/// padding (47+label -> 39+label), then inactive -> 22,
-/// then drop the active label (icon-only active pill, still
-/// accent-filled + named for screen readers). At 440px the
-/// label survives for every page; at 360px with all 12
-/// pages it drops.
+/// The old fixed arithmetic overflowed: 13 pages with
+/// "Notifications" active need more than the 404px content
+/// width at the default size, and even "Music" overflowed
+/// at 360px. Shrink order here: inactive pills 24 -> 23,
+/// then active padding (47+label -> 39+label), then
+/// inactive -> 22 -> 21.5, then drop the active label
+/// (icon-only active pill, still accent-filled + named for
+/// screen readers). At 440px the label survives for every
+/// page; at 360px with all 13 pages it drops.
 pub(crate) fn nav_layout(available: f32, label_widths: &[f32], active: usize) -> NavLayout {
     let n = label_widths.len();
     if n == 0 {
@@ -142,7 +142,7 @@ pub(crate) fn nav_layout(available: f32, label_widths: &[f32], active: usize) ->
         return build(inactive_desired, active_full, true);
     }
     // Label kept: shrink inactive pills and active padding.
-    for inactive_floor in [23.0, 22.0] {
+    for inactive_floor in [23.0, 22.0, 21.5] {
         let inactive =
             ((available - gaps - active_full) / others).clamp(inactive_floor, inactive_desired);
         let active_w = available - gaps - inactive * others;
@@ -370,10 +370,11 @@ mod nav_tests {
     #[test]
     fn nav_layout_label_kept_at_default_dropped_at_min() {
         // Default 440 panel (404 content): even Notifications
-        // keeps its label, inactive pills shrink below 24.
+        // keeps its label with all 13 pages, inactive pills
+        // shrink to the 21.5 floor.
         let layout = nav_layout(404.0, &LABEL_W, 1);
         assert!(layout.show_label);
-        assert!(layout.widths[0] < 24.0 && layout.widths[0] >= 22.0);
+        assert!(layout.widths[0] < 22.0 && layout.widths[0] >= 21.5);
         // Min 360 panel (324 content): label drops, row fits.
         let layout = nav_layout(324.0, &LABEL_W, 1);
         assert!(!layout.show_label);
@@ -428,8 +429,8 @@ mod nav_tests {
         };
         assert_eq!(nav_key_action(egui::Key::ArrowRight, ctrl), None);
         // Wrap both ends; number past visible pages ignored.
-        assert_eq!(nav_target_index(NavAction::Next, Some(11), 12), Some(0));
-        assert_eq!(nav_target_index(NavAction::Prev, Some(0), 12), Some(11));
+        assert_eq!(nav_target_index(NavAction::Next, Some(12), 13), Some(0));
+        assert_eq!(nav_target_index(NavAction::Prev, Some(0), 13), Some(12));
         assert_eq!(nav_target_index(NavAction::Index(9), Some(0), 6), None);
         assert_eq!(nav_target_index(NavAction::Next, None, 0), None);
     }
@@ -485,8 +486,8 @@ mod nav_tests {
                 for _ in 0..3 {
                     let (out, shapes) =
                         render_nav(&ctx, content_w, current, &mut widths, None, Vec::new());
-                    assert_eq!(out.rects.len(), 12);
-                    assert_eq!(out.ids.len(), 12);
+                    assert_eq!(out.rects.len(), ALL_PAGES.len());
+                    assert_eq!(out.ids.len(), ALL_PAGES.len());
                     for rect in &out.rects {
                         assert!(
                             rect.min.x >= -0.01 && rect.max.x <= content_w + 0.01,
@@ -511,7 +512,7 @@ mod nav_tests {
         let ctx = egui::Context::default();
         let mut widths = HashMap::new();
         let (out, _) = render_nav(&ctx, 404.0, Page::Music, &mut widths, None, Vec::new());
-        let settings_center = out.rects[11].center();
+        let settings_center = out.rects[ALL_PAGES.len() - 1].center();
         let press = vec![
             egui::Event::PointerMoved(settings_center),
             egui::Event::PointerButton {
