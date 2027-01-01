@@ -285,6 +285,15 @@ fn header(ui: &mut egui::Ui, title: &str, accent: egui::Color32) {
     ui.add_space(6.0);
 }
 
+/// Width of one button in a stretched row of `count`
+/// equal buttons separated by `spacing`.
+fn stretched_button_width(row_width: f32, count: usize, spacing: f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    ((row_width - spacing * (count - 1) as f32) / count as f32).max(0.0)
+}
+
 fn overview(
     ui: &mut egui::Ui,
     state: &mut CapsuleState,
@@ -341,11 +350,14 @@ fn overview(
                         if is_selected {
                             if let Some(text) = &mut state.rename_text {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                // Save/Cancel equal width; the
+                                // text box takes the rest.
+                                let btn_w = 64.0;
                                 let resp = theme::input_h(
                                     ui,
                                     text,
                                     "Capsule name",
-                                    width - 210.0,
+                                    (ui.available_width() - 2.0 * btn_w - 12.0).max(60.0),
                                     1,
                                     theme::success(),
                                     26.0,
@@ -368,7 +380,7 @@ fn overview(
                                     "Save",
                                     theme::Btn::Primary,
                                     theme::success(),
-                                    52.0,
+                                    btn_w,
                                     26.0,
                                 ) {
                                     rename_done = true;
@@ -378,7 +390,7 @@ fn overview(
                                     "Cancel",
                                     theme::Btn::Secondary,
                                     accent,
-                                    60.0,
+                                    btn_w,
                                     26.0,
                                 ) {
                                     rename_cancelled = true;
@@ -438,25 +450,36 @@ fn overview(
                         )),
                     );
                     ui.horizontal(|ui| {
+                        // All action buttons stretched to the
+                        // same width, filling the card row:
+                        // Preview/Update/Rename/Delete, plus
+                        // Cancel beside Delete while confirming.
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let confirming = is_selected && state.confirm_delete;
+                        let btn_w = stretched_button_width(
+                            ui.available_width(),
+                            if confirming { 5 } else { 4 },
+                            6.0,
+                        );
                         for (label, act, variant) in [
                             ("Preview", "preview", theme::Btn::Ghost),
                             ("Update", "update", theme::Btn::Ghost),
                             ("Rename", "rename", theme::Btn::Success),
                         ] {
-                            if theme::button_h(ui, label, variant, accent, 0.0, 22.0) {
+                            if theme::button_h(ui, label, variant, accent, btn_w, 22.0) {
                                 action = Some((capsule.id.clone(), act));
                             }
                         }
                         // Delete confirmation right beside the
                         // Delete action, same row: red Delete +
                         // Cancel. No separate div/box.
-                        if is_selected && state.confirm_delete {
+                        if confirming {
                             if theme::button_h(
                                 ui,
                                 "Delete",
                                 theme::Btn::Primary,
                                 theme::danger(),
-                                0.0,
+                                btn_w,
                                 22.0,
                             ) {
                                 delete_done = true;
@@ -466,7 +489,7 @@ fn overview(
                                 "Cancel",
                                 theme::Btn::Secondary,
                                 accent,
-                                0.0,
+                                btn_w,
                                 22.0,
                             ) {
                                 delete_cancelled = true;
@@ -476,7 +499,7 @@ fn overview(
                             "Delete",
                             theme::Btn::Destructive,
                             accent,
-                            0.0,
+                            btn_w,
                             22.0,
                         ) {
                             action = Some((capsule.id.clone(), "delete"));
@@ -1254,13 +1277,17 @@ mod tests {
     /// the card, above the nav, no Duplicate action.
     #[test]
     fn capsule_rename_and_delete_boxes_inside_card() {
-        for (rename, want) in [(true, "Save"), (false, "Cancel")] {
+        // Equal stretched widths: 4 buttons fill the row.
+        assert_eq!(super::stretched_button_width(368.0, 4, 6.0), 87.5);
+        assert_eq!(super::stretched_button_width(368.0, 5, 6.0), 68.8);
+        for (mode, want) in [(2, "Preview"), (1, "Save"), (0, "Cancel")] {
+            let rename = mode == 1;
             let ctx = egui::Context::default();
             let mut state = sample_state();
             state.view = View::Overview;
             if rename {
                 state.rename_text = Some("Study".into());
-            } else {
+            } else if mode == 0 {
                 state.confirm_delete = true;
             }
             let mut cfg = Config::default();
@@ -1288,7 +1315,9 @@ mod tests {
                     .shapes
                     .iter()
                     .filter_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_string())),
+                        egui::Shape::Text(t) => {
+                            Some((t.pos + t.galley.size() / 2.0, t.galley.text().to_string()))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -1315,14 +1344,38 @@ mod tests {
                 "delete paragraph/div leaked: {texts:?}"
             );
             let box_pos = pos_of(want);
-            let cancel = pos_of("Cancel");
             assert!(box_pos.y < 150.0, "box too low: {box_pos:?}");
+            // Stretched equal buttons: action centers are
+            // evenly spaced across the full card row.
+            let labels: &[&str] = if mode == 0 {
+                &["Preview", "Update", "Rename", "Delete", "Cancel"]
+            } else {
+                &["Preview", "Update", "Rename", "Delete"]
+            };
+            let centers: Vec<f32> = labels.iter().map(|l| pos_of(l).x).collect();
+            for pair in centers.windows(2) {
+                let gap = pair[1] - pair[0];
+                let first = centers[1] - centers[0];
+                assert!(
+                    (gap - first).abs() < 1.5,
+                    "action buttons not equal width: {labels:?} {centers:?}"
+                );
+            }
+            if mode == 2 {
+                continue;
+            }
+            let cancel = pos_of("Cancel");
             assert!(cancel.y < 150.0, "Cancel over nav: {cancel:?}");
             assert!(
                 (cancel.y - box_pos.y).abs() < 8.0,
                 "Cancel not in same row: {box_pos:?} {cancel:?}"
             );
             if rename {
+                // Save/Cancel equal width (64 + 6 spacing).
+                assert!(
+                    ((cancel.x - box_pos.x) - 70.0).abs() < 1.5,
+                    "Save/Cancel not equal: {box_pos:?} {cancel:?}"
+                );
                 // Text box in place of the name: "Study"
                 // appears once, at the top of the card,
                 // on the Save row.

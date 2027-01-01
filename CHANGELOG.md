@@ -16,7 +16,8 @@ iteratively on a real Windows machine.
   paragraphs), Done pinned bottom-right. Shelf icon is now
   an archive box. Capsule card: Duplicate removed, Rename
   (green) edits the name in place at the top of the card,
-  Delete (red) confirms right beside the action.
+  Delete (red) confirms right beside the action. Card
+  action buttons are stretched to equal widths.
 
 - Clipboard privacy: content marked do-not-store by other apps
   (password managers' opt-out formats) is never captured;
