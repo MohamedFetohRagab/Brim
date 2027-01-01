@@ -93,27 +93,22 @@ jobs:
           cd dist-addon && zip -r "../brim-${version}-x64.zip" .
           cd .. && sha256sum "brim-${version}-x64.zip" && stat -c%s "brim-${version}-x64.zip"
 
+      # Both release assets ride this artifact so the gated
+      # publish job (below) can download and publish them
+      # without rebuilding. No publishing happens in this job.
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: brim-windows
-          path: brim-windows.zip
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}
-          files: |
+          path: |
             brim-windows.zip
             brim-*-x64.zip
-          generate_release_notes: true
+          if-no-files-found: error
 
   test-windows:
-    # Unit tests only run on Windows. Advisory until the first green
-    # run, so a runner linking problem cannot block the release build.
+    # Unit tests only run on Windows. Required: the publish job
+    # needs this job, so a test failure blocks the release.
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -190,7 +185,9 @@ jobs:
           $deadline = (Get-Date).AddSeconds(20)
           while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; throw "Brim did not exit after smoke cycle" }
+          $p.WaitForExit()
           "exit code: $($p.ExitCode)" | Tee-Object shots\result.txt
+          if ($p.ExitCode -ne 0) { throw "Brim smoke exited with code $($p.ExitCode), expected 0" }
           $count = (Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full').Count
           if ($count -ne 12) { throw "expected 12 page shots, got $count" }
           Get-ChildItem shots | Select-Object Name,Length
@@ -200,3 +197,29 @@ jobs:
         with:
           name: brim-smoke-screenshots
           path: shots/
+
+  publish:
+    # Release gate: publishing only happens after the build, the
+    # Windows unit tests, and the real-Windows smoke cycle (exit
+    # code 0) all pass, and only for a v* tag or a manual dispatch.
+    # On branches/PRs this job is skipped; the other jobs still run.
+    runs-on: ubuntu-latest
+    needs: [build-windows, test-windows, smoke-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: brim-windows
+
+      - name: Verify release assets present
+        run: ls -l brim-windows.zip brim-*-x64.zip
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}
+          files: |
+            brim-windows.zip
+            brim-*-x64.zip
+          generate_release_notes: true
