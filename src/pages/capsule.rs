@@ -335,19 +335,90 @@ fn overview(
                 let is_selected = state.selected.as_deref() == Some(capsule.id.as_str());
                 theme::card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        theme::label(ui, theme::body(&capsule.name));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::button_h(
-                                ui,
-                                "Restore",
-                                theme::Btn::Primary,
-                                accent,
-                                0.0,
-                                24.0,
-                            ) {
-                                action = Some((capsule.id.clone(), "restore"));
+                        // Rename edits the name in place: the
+                        // text box replaces the name at the top
+                        // of the card, Save/Cancel beside it.
+                        if is_selected {
+                            if let Some(text) = &mut state.rename_text {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let resp = theme::input_h(
+                                    ui,
+                                    text,
+                                    "Capsule name",
+                                    width - 210.0,
+                                    1,
+                                    theme::success(),
+                                    26.0,
+                                );
+                                if state.rename_focus {
+                                    resp.request_focus();
+                                    state.rename_focus = false;
+                                }
+                                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    rename_done = true;
+                                }
+                                if resp.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    rename_cancelled = true;
+                                }
+                                if theme::button_h(
+                                    ui,
+                                    "Save",
+                                    theme::Btn::Primary,
+                                    theme::success(),
+                                    52.0,
+                                    26.0,
+                                ) {
+                                    rename_done = true;
+                                }
+                                if theme::button_h(
+                                    ui,
+                                    "Cancel",
+                                    theme::Btn::Secondary,
+                                    accent,
+                                    60.0,
+                                    26.0,
+                                ) {
+                                    rename_cancelled = true;
+                                }
+                            } else {
+                                theme::label(ui, theme::body(&capsule.name));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::button_h(
+                                            ui,
+                                            "Restore",
+                                            theme::Btn::Primary,
+                                            accent,
+                                            0.0,
+                                            24.0,
+                                        ) {
+                                            action = Some((capsule.id.clone(), "restore"));
+                                        }
+                                    },
+                                );
                             }
-                        });
+                        } else {
+                            theme::label(ui, theme::body(&capsule.name));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::button_h(
+                                        ui,
+                                        "Restore",
+                                        theme::Btn::Primary,
+                                        accent,
+                                        0.0,
+                                        24.0,
+                                    ) {
+                                        action = Some((capsule.id.clone(), "restore"));
+                                    }
+                                },
+                            );
+                        }
                     });
                     let missing = capsule.missing_files();
                     let status = if missing > 0 {
@@ -366,98 +437,49 @@ fn overview(
                             status
                         )),
                     );
-                    // Inline Rename box INSIDE this card
-                    // (1 Jan 2027: the old row rendered below
-                    // the scroll area, behind the nav).
-                    if is_selected {
-                        if let Some(text) = &mut state.rename_text {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let resp = theme::input_h(
-                                    ui,
-                                    text,
-                                    "Capsule name",
-                                    width - 168.0,
-                                    1,
-                                    theme::success(),
-                                    28.0,
-                                );
-                                if state.rename_focus {
-                                    resp.request_focus();
-                                    state.rename_focus = false;
-                                }
-                                if theme::button_h(
-                                    ui,
-                                    "Save",
-                                    theme::Btn::Primary,
-                                    theme::success(),
-                                    56.0,
-                                    28.0,
-                                ) {
-                                    rename_done = true;
-                                }
-                                if theme::button_h(
-                                    ui,
-                                    "Cancel",
-                                    theme::Btn::Secondary,
-                                    accent,
-                                    64.0,
-                                    28.0,
-                                ) {
-                                    rename_cancelled = true;
-                                }
-                            });
-                        } else if state.confirm_delete {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                theme::label(
-                                    ui,
-                                    egui::RichText::new("Delete this capsule?")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(theme::danger_soft()),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if theme::button_h(
-                                            ui,
-                                            "Cancel",
-                                            theme::Btn::Secondary,
-                                            accent,
-                                            64.0,
-                                            28.0,
-                                        ) {
-                                            delete_cancelled = true;
-                                        }
-                                        if theme::button_h(
-                                            ui,
-                                            "Delete",
-                                            theme::Btn::Primary,
-                                            theme::danger(),
-                                            64.0,
-                                            28.0,
-                                        ) {
-                                            delete_done = true;
-                                        }
-                                    },
-                                );
-                            });
-                        }
-                    }
                     ui.horizontal(|ui| {
                         for (label, act, variant) in [
                             ("Preview", "preview", theme::Btn::Ghost),
                             ("Update", "update", theme::Btn::Ghost),
                             ("Rename", "rename", theme::Btn::Success),
-                            ("Delete", "delete", theme::Btn::Destructive),
                         ] {
                             if theme::button_h(ui, label, variant, accent, 0.0, 22.0) {
                                 action = Some((capsule.id.clone(), act));
                             }
+                        }
+                        // Delete confirmation right beside the
+                        // Delete action, same row: red Delete +
+                        // Cancel. No separate div/box.
+                        if is_selected && state.confirm_delete {
+                            if theme::button_h(
+                                ui,
+                                "Delete",
+                                theme::Btn::Primary,
+                                theme::danger(),
+                                0.0,
+                                22.0,
+                            ) {
+                                delete_done = true;
+                            }
+                            if theme::button_h(
+                                ui,
+                                "Cancel",
+                                theme::Btn::Secondary,
+                                accent,
+                                0.0,
+                                22.0,
+                            ) {
+                                delete_cancelled = true;
+                            }
+                        } else if theme::button_h(
+                            ui,
+                            "Delete",
+                            theme::Btn::Destructive,
+                            accent,
+                            0.0,
+                            22.0,
+                        ) {
+                            action = Some((capsule.id.clone(), "delete"));
                         }
                     });
                 });
@@ -1226,13 +1248,13 @@ mod tests {
         assert!(done.y > 135.0, "Done not at bottom: {done:?}");
     }
 
-    /// Regression (1 Jan 2027): Rename/Delete boxes rendered
-    /// below the overview scroll area, behind the nav.
-    /// Both states must render inside the card, above the
-    /// nav area, with no Duplicate action.
+    /// Regression (1 Jan 2027): Rename edits the name in
+    /// place at the top of the card; Delete confirmation
+    /// sits beside Delete in the actions row. Both inside
+    /// the card, above the nav, no Duplicate action.
     #[test]
     fn capsule_rename_and_delete_boxes_inside_card() {
-        for (rename, want) in [(true, "Save"), (false, "Delete this capsule?")] {
+        for (rename, want) in [(true, "Save"), (false, "Cancel")] {
             let ctx = egui::Context::default();
             let mut state = sample_state();
             state.view = View::Overview;
@@ -1288,14 +1310,47 @@ mod tests {
                     .map(|(p, _)| *p)
                     .unwrap_or_else(|| panic!("missing {want:?} in {texts:?}"))
             };
+            assert!(
+                !texts.iter().any(|(_, t)| t == "Delete this capsule?"),
+                "delete paragraph/div leaked: {texts:?}"
+            );
             let box_pos = pos_of(want);
             let cancel = pos_of("Cancel");
             assert!(box_pos.y < 150.0, "box too low: {box_pos:?}");
             assert!(cancel.y < 150.0, "Cancel over nav: {cancel:?}");
             assert!(
                 (cancel.y - box_pos.y).abs() < 8.0,
-                "Cancel not in box row: {box_pos:?} {cancel:?}"
+                "Cancel not in same row: {box_pos:?} {cancel:?}"
             );
+            if rename {
+                // Text box in place of the name: "Study"
+                // appears once, at the top of the card,
+                // on the Save row.
+                let names: Vec<_> = texts.iter().filter(|(_, t)| t == "Study").collect();
+                assert_eq!(names.len(), 1, "name duplicated: {texts:?}");
+                assert!(
+                    names[0].0.y < 80.0,
+                    "textbox not at name spot: {:?}",
+                    names[0].0
+                );
+                assert!(
+                    (names[0].0.y - box_pos.y).abs() < 8.0,
+                    "Save not beside textbox: {:?} {box_pos:?}",
+                    names[0].0
+                );
+            } else {
+                // Confirm beside Delete in the actions row.
+                let del = pos_of("Delete");
+                let ren = pos_of("Rename");
+                assert!(
+                    (cancel.y - del.y).abs() < 8.0 && (cancel.y - ren.y).abs() < 8.0,
+                    "confirm not in actions row: {del:?} {ren:?} {cancel:?}"
+                );
+                assert!(
+                    cancel.x > del.x,
+                    "Cancel not beside Delete: {del:?} {cancel:?}"
+                );
+            }
         }
     }
 
