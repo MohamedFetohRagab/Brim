@@ -68,6 +68,12 @@ pub fn danger() -> egui::Color32 {
 pub fn danger_soft() -> egui::Color32 {
     egui::Color32::from_rgb(255, 99, 88)
 }
+pub fn success() -> egui::Color32 {
+    egui::Color32::from_rgb(34, 197, 94)
+}
+pub fn success_soft() -> egui::Color32 {
+    egui::Color32::from_rgb(74, 222, 128)
+}
 pub fn warning() -> egui::Color32 {
     egui::Color32::from_rgb(255, 159, 10)
 }
@@ -680,6 +686,7 @@ pub enum Btn {
     Secondary,
     Ghost,
     Destructive,
+    Success,
 }
 
 /// Modern button. `width` 0 = hug label. Returns clicked.
@@ -745,6 +752,11 @@ pub fn button_selected_h(
             danger().gamma_multiply(0.16 + hover * 0.14),
             danger_soft(),
             danger().gamma_multiply(0.35),
+        ),
+        Btn::Success => (
+            success().gamma_multiply(0.16 + hover * 0.14),
+            success_soft(),
+            success().gamma_multiply(0.35),
         ),
         Btn::Ghost if !selected => (
             egui::Color32::TRANSPARENT

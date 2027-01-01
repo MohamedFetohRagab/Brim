@@ -45,6 +45,7 @@ pub struct CapsuleState {
     cancel: Option<Arc<AtomicBool>>,
     // Inline rename / delete confirm / clean confirm / consent
     rename_text: Option<String>,
+    rename_focus: bool,
     confirm_delete: bool,
     confirm_clean: bool,
     show_consent: bool,
@@ -71,6 +72,7 @@ impl Default for CapsuleState {
             restore_rx: None,
             cancel: None,
             rename_text: None,
+            rename_focus: false,
             confirm_delete: false,
             confirm_clean: false,
             show_consent: false,
@@ -317,12 +319,20 @@ fn overview(
         return;
     }
     let mut action: Option<(String, &'static str)> = None;
+    let mut rename_done = false;
+    let mut rename_cancelled = false;
+    let mut delete_done = false;
+    let mut delete_cancelled = false;
+    // Clone the list so the inline rename/delete box can
+    // borrow state mutably while rendering inside its card.
+    let capsules = state.store.capsules.clone();
     egui::ScrollArea::vertical()
         .max_height(ui.available_height())
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(width - 8.0);
-            for capsule in &state.store.capsules {
+            for capsule in &capsules {
+                let is_selected = state.selected.as_deref() == Some(capsule.id.as_str());
                 theme::card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         theme::label(ui, theme::body(&capsule.name));
@@ -356,15 +366,96 @@ fn overview(
                             status
                         )),
                     );
+                    // Inline Rename box INSIDE this card
+                    // (1 Jan 2027: the old row rendered below
+                    // the scroll area, behind the nav).
+                    if is_selected {
+                        if let Some(text) = &mut state.rename_text {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let resp = theme::input_h(
+                                    ui,
+                                    text,
+                                    "Capsule name",
+                                    width - 168.0,
+                                    1,
+                                    theme::success(),
+                                    28.0,
+                                );
+                                if state.rename_focus {
+                                    resp.request_focus();
+                                    state.rename_focus = false;
+                                }
+                                if theme::button_h(
+                                    ui,
+                                    "Save",
+                                    theme::Btn::Primary,
+                                    theme::success(),
+                                    56.0,
+                                    28.0,
+                                ) {
+                                    rename_done = true;
+                                }
+                                if theme::button_h(
+                                    ui,
+                                    "Cancel",
+                                    theme::Btn::Secondary,
+                                    accent,
+                                    64.0,
+                                    28.0,
+                                ) {
+                                    rename_cancelled = true;
+                                }
+                            });
+                        } else if state.confirm_delete {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                theme::label(
+                                    ui,
+                                    egui::RichText::new("Delete this capsule?")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(theme::danger_soft()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if theme::button_h(
+                                            ui,
+                                            "Cancel",
+                                            theme::Btn::Secondary,
+                                            accent,
+                                            64.0,
+                                            28.0,
+                                        ) {
+                                            delete_cancelled = true;
+                                        }
+                                        if theme::button_h(
+                                            ui,
+                                            "Delete",
+                                            theme::Btn::Primary,
+                                            theme::danger(),
+                                            64.0,
+                                            28.0,
+                                        ) {
+                                            delete_done = true;
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
                     ui.horizontal(|ui| {
-                        for (label, act) in [
-                            ("Preview", "preview"),
-                            ("Update", "update"),
-                            ("Duplicate", "duplicate"),
-                            ("Rename", "rename"),
-                            ("Delete", "delete"),
+                        for (label, act, variant) in [
+                            ("Preview", "preview", theme::Btn::Ghost),
+                            ("Update", "update", theme::Btn::Ghost),
+                            ("Rename", "rename", theme::Btn::Success),
+                            ("Delete", "delete", theme::Btn::Destructive),
                         ] {
-                            if theme::button_h(ui, label, theme::Btn::Ghost, accent, 0.0, 22.0) {
+                            if theme::button_h(ui, label, variant, accent, 0.0, 22.0) {
                                 action = Some((capsule.id.clone(), act));
                             }
                         }
@@ -373,9 +464,40 @@ fn overview(
                 ui.add_space(6.0);
             }
         });
+    if rename_cancelled {
+        state.rename_text = None;
+    }
+    if rename_done {
+        if let Some(name) = state.rename_text.take() {
+            if let Some(c) = state
+                .store
+                .capsules
+                .iter_mut()
+                .find(|c| Some(&c.id) == state.selected.as_ref())
+            {
+                if !name.trim().is_empty() {
+                    c.name = name.trim().to_string();
+                    c.updated_unix = crate::state::now_unix();
+                }
+            }
+            state.store.save();
+        }
+    }
+    if delete_cancelled {
+        state.confirm_delete = false;
+    }
+    if delete_done {
+        state
+            .store
+            .capsules
+            .retain(|c| Some(&c.id) != state.selected.as_ref());
+        state.store.save();
+        state.confirm_delete = false;
+    }
     if let Some((id, act)) = action {
         state.selected = Some(id.clone());
         state.confirm_delete = false;
+        state.rename_text = None;
         match act {
             "restore" => {
                 state.mode = RestoreMode::All;
@@ -393,73 +515,13 @@ fn overview(
                     .unwrap_or_default();
                 state.start_capture(cfg.capsule_chrome_cdp, Some(id));
             }
-            "duplicate" => {
-                if let Some(c) = state.selected_capsule().cloned() {
-                    if state.store.capsules.len() < MAX_CAPSULES {
-                        let mut copy = c;
-                        copy.id = new_id("cap");
-                        copy.name = format!("{} copy", copy.name);
-                        copy.updated_unix = crate::state::now_unix();
-                        state.store.capsules.insert(0, copy);
-                        state.store.save();
-                    }
-                }
-            }
             "rename" => {
                 state.rename_text = state.selected_capsule().map(|c| c.name.clone());
+                state.rename_focus = true;
             }
             "delete" => state.confirm_delete = true,
             _ => {}
         }
-    }
-    // Inline rename / delete confirm overlay row.
-    if let Some(text) = &mut state.rename_text {
-        let mut done = false;
-        let mut cancelled = false;
-        ui.horizontal(|ui| {
-            theme::input_h(ui, text, "Capsule name", width - 150.0, 1, accent, 28.0);
-            if theme::button_h(ui, "Save", theme::Btn::Primary, accent, 56.0, 28.0) {
-                done = true;
-            }
-            if theme::button_h(ui, "Cancel", theme::Btn::Secondary, accent, 64.0, 28.0) {
-                cancelled = true;
-            }
-        });
-        if cancelled {
-            state.rename_text = None;
-        }
-        if done {
-            if let Some(name) = state.rename_text.take() {
-                if let Some(c) = state
-                    .store
-                    .capsules
-                    .iter_mut()
-                    .find(|c| Some(&c.id) == state.selected.as_ref())
-                {
-                    if !name.trim().is_empty() {
-                        c.name = name.trim().to_string();
-                        c.updated_unix = crate::state::now_unix();
-                    }
-                }
-                state.store.save();
-            }
-        }
-    }
-    if state.confirm_delete {
-        ui.horizontal(|ui| {
-            theme::label(ui, theme::dim("Delete this capsule?"));
-            if theme::button_h(ui, "Delete", theme::Btn::Destructive, accent, 60.0, 26.0) {
-                state
-                    .store
-                    .capsules
-                    .retain(|c| Some(&c.id) != state.selected.as_ref());
-                state.store.save();
-                state.confirm_delete = false;
-            }
-            if theme::button_h(ui, "Cancel", theme::Btn::Secondary, accent, 64.0, 26.0) {
-                state.confirm_delete = false;
-            }
-        });
     }
 }
 
@@ -1162,6 +1224,79 @@ mod tests {
         let done = pos_of("Done");
         assert!(done.x > 300.0, "Done not bottom-right: {done:?}");
         assert!(done.y > 135.0, "Done not at bottom: {done:?}");
+    }
+
+    /// Regression (1 Jan 2027): Rename/Delete boxes rendered
+    /// below the overview scroll area, behind the nav.
+    /// Both states must render inside the card, above the
+    /// nav area, with no Duplicate action.
+    #[test]
+    fn capsule_rename_and_delete_boxes_inside_card() {
+        for (rename, want) in [(true, "Save"), (false, "Delete this capsule?")] {
+            let ctx = egui::Context::default();
+            let mut state = sample_state();
+            state.view = View::Overview;
+            if rename {
+                state.rename_text = Some("Study".into());
+            } else {
+                state.confirm_delete = true;
+            }
+            let mut cfg = Config::default();
+            let accent = egui::Color32::from_rgb(56, 189, 248);
+            let mut texts: Vec<(egui::Pos2, String)> = Vec::new();
+            for _ in 0..3 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(404.0, 178.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.set_max_size(egui::vec2(404.0, 178.0));
+                                let _ = super::ui(ui, &mut state, &mut cfg, accent);
+                            });
+                    },
+                );
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_string())),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            assert!(
+                !texts.iter().any(|(_, t)| t == "Duplicate"),
+                "Duplicate still present: {texts:?}"
+            );
+            for (pos, text) in &texts {
+                assert!(
+                    pos.x >= -1.0 && pos.x <= 404.0 && pos.y >= -1.0 && pos.y <= 170.0,
+                    "text {text:?} outside/over nav at {pos:?}"
+                );
+            }
+            let pos_of = |want: &str| {
+                texts
+                    .iter()
+                    .find(|(_, t)| t == want)
+                    .map(|(p, _)| *p)
+                    .unwrap_or_else(|| panic!("missing {want:?} in {texts:?}"))
+            };
+            let box_pos = pos_of(want);
+            let cancel = pos_of("Cancel");
+            assert!(box_pos.y < 150.0, "box too low: {box_pos:?}");
+            assert!(cancel.y < 150.0, "Cancel over nav: {cancel:?}");
+            assert!(
+                (cancel.y - box_pos.y).abs() < 8.0,
+                "Cancel not in box row: {box_pos:?} {cancel:?}"
+            );
+        }
     }
 
     // Alias so the test reads clearly.
