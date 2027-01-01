@@ -124,7 +124,12 @@ mod imp {
         _cancel: &AtomicBool,
     ) -> RestoreReport {
         RestoreReport {
-            warnings: vec!["Capsule restore needs Windows.".into()],
+            entries: vec![ReportEntry::new(
+                ReportStatus::Warning,
+                "Capsule",
+                Some("restore needs Windows".into()),
+            )],
+            warning_count: 1,
             ..Default::default()
         }
     }
@@ -544,9 +549,12 @@ mod imp {
                 .filter(|(e, _, _)| wanted.contains(&e.to_ascii_lowercase()))
                 .count();
             if still > 0 {
-                report.warnings.push(format!(
-                    "{still} window(s) stayed open (unsaved work?) — nothing was forced."
-                ));
+                report.warning_count += 1;
+                report.push(
+                    ReportStatus::Warning,
+                    "Current windows",
+                    Some(format!("{still} stayed open — nothing forced")),
+                );
             }
             emit(
                 step,
@@ -566,7 +574,7 @@ mod imp {
                 return report;
             }
             if mode == RestoreMode::Selected && !selected.contains(&app.id) {
-                report.skipped.push(app.app_name.clone());
+                report.push(ReportStatus::Skipped, app.app_name.clone(), None);
                 emit(step, StepState::Skipped, &app.app_name);
                 step += 1;
                 continue;
@@ -587,18 +595,21 @@ mod imp {
                 for (hwnd, entry) in existing.iter().zip(app.windows.iter()) {
                     apply_layout(*hwnd, entry, &mons);
                 }
-                report
-                    .succeeded
-                    .push(format!("{} (already open)", app.app_name));
+                report.push(
+                    ReportStatus::Restored,
+                    app.app_name.clone(),
+                    Some("already open".into()),
+                );
                 emit(step, StepState::Done, &app.app_name);
                 step += 1;
                 continue;
             }
             if !launchable_exe(&app.exe_path) || !std::path::Path::new(&app.exe_path).exists() {
-                report.failed.push(format!(
-                    "{} couldn't be opened. Check whether it is still installed.",
-                    app.app_name
-                ));
+                report.push(
+                    ReportStatus::Failed,
+                    app.app_name.clone(),
+                    Some("couldn't open — still installed?".into()),
+                );
                 emit(step, StepState::Failed, &app.app_name);
                 step += 1;
                 continue;
@@ -609,12 +620,11 @@ mod imp {
             // files, launch the app itself.
             let mut launched = false;
             let mut file_warnings = 0;
+            let mut notes: Vec<String> = Vec::new();
             for f in &app.files {
                 if !std::path::Path::new(&f.path).exists() {
-                    report.warnings.push(format!(
-                        "{} could not be found. It may have been moved or deleted.",
-                        f.name
-                    ));
+                    report.warning_count += 1;
+                    notes.push(format!("{} not found", f.name));
                     file_warnings += 1;
                     continue;
                 }
@@ -626,7 +636,8 @@ mod imp {
                     Ok(()) => launched = true,
                     Err(e) => {
                         crate::log::warn(&format!("capsule file open failed: {e}"));
-                        report.warnings.push(friendly_error(&f.name, &e));
+                        report.warning_count += 1;
+                        notes.push(format!("{}: {}", f.name, short_error_note(&e)));
                         file_warnings += 1;
                     }
                 }
@@ -636,7 +647,7 @@ mod imp {
                     Ok(()) => launched = true,
                     Err(e) => {
                         crate::log::warn(&format!("capsule launch failed: {e}"));
-                        report.failed.push(friendly_error(&app.app_name, &e));
+                        notes.push(short_error_note(&e));
                     }
                 }
             }
@@ -659,12 +670,14 @@ mod imp {
                         apply_layout(*hwnd, entry, &mons);
                     }
                 } else if !cancel.load(Ordering::Relaxed) {
-                    report.warnings.push(format!(
-                        "{} started, but its window didn't appear in time to arrange it.",
-                        app.app_name
-                    ));
+                    report.warning_count += 1;
+                    notes.push("started, window not arranged".into());
                 }
-                report.succeeded.push(app.app_name.clone());
+                report.push(
+                    ReportStatus::Restored,
+                    app.app_name.clone(),
+                    (!notes.is_empty()).then(|| notes.join("; ")),
+                );
                 emit(
                     step,
                     if file_warnings > 0 {
@@ -675,6 +688,11 @@ mod imp {
                     &app.app_name,
                 );
             } else {
+                report.push(
+                    ReportStatus::Failed,
+                    app.app_name.clone(),
+                    (!notes.is_empty()).then(|| notes.join("; ")),
+                );
                 emit(step, StepState::Failed, &app.app_name);
             }
             step += 1;
@@ -694,7 +712,11 @@ mod imp {
                 .filter(|u| restorable_url(u))
                 .collect();
             if urls.is_empty() {
-                report.skipped.push(label.clone());
+                report.push(
+                    ReportStatus::Skipped,
+                    session.browser.clone(),
+                    Some("no restorable tabs".into()),
+                );
                 emit(step, StepState::Skipped, &label);
                 step += 1;
                 continue;
@@ -706,6 +728,7 @@ mod imp {
             };
             let mut opened = 0usize;
             let mut dupes = 0usize;
+            let mut session_failed = false;
             match endpoint {
                 Some(ep) => {
                     let existing = chrome::open_urls(&ep);
@@ -736,7 +759,12 @@ mod imp {
                             Ok(()) => opened = urls.len(),
                             Err(e) => {
                                 crate::log::warn(&format!("capsule browser launch failed: {e}"));
-                                report.failed.push(friendly_error(&session.browser, &e));
+                                session_failed = true;
+                                report.push(
+                                    ReportStatus::Failed,
+                                    session.browser.clone(),
+                                    Some(short_error_note(&e)),
+                                );
                             }
                         }
                     } else {
@@ -750,22 +778,27 @@ mod imp {
                 }
             }
             if opened > 0 || dupes > 0 {
-                report.succeeded.push(format!(
-                    "{}: {opened} tab(s) opened{}",
-                    session.browser,
-                    if dupes > 0 {
-                        format!(", {dupes} already open")
-                    } else {
-                        String::new()
-                    }
-                ));
+                report.push(
+                    ReportStatus::Restored,
+                    session.browser.clone(),
+                    Some(format!(
+                        "{opened} tab(s) opened{}",
+                        if dupes > 0 {
+                            format!(", {dupes} already open")
+                        } else {
+                            String::new()
+                        }
+                    )),
+                );
                 emit(step, StepState::Done, &label);
             } else {
-                if report.failed.is_empty() {
-                    report.warnings.push(format!(
-                        "{} session information is currently unavailable. Other Capsule items were still restored.",
-                        session.browser
-                    ));
+                if !session_failed {
+                    report.warning_count += 1;
+                    report.push(
+                        ReportStatus::Warning,
+                        session.browser.clone(),
+                        Some("session unavailable".into()),
+                    );
                 }
                 emit(step, StepState::Warning, &label);
             }

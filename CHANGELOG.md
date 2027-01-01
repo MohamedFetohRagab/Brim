@@ -11,7 +11,10 @@ iteratively on a real Windows machine.
   compact Chrome consent that no longer pushes the list
   below the nav, much smaller inclusion toggles. Notes:
   equal editor boxes, no "no calendar needed" text, new
-  notebook-and-pen icon.
+  notebook-and-pen icon. Capsule restore report: one row
+  per app with a check/cross and a short note beside it (no
+  paragraphs), Done pinned bottom-right. Shelf icon is now
+  an archive box.
 
 - Clipboard privacy: content marked do-not-store by other apps
   (password managers' opt-out formats) is never captured;

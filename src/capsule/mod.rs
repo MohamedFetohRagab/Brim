@@ -473,38 +473,75 @@ pub enum StepState {
     Skipped,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportStatus {
+    Restored,
+    Failed,
+    Skipped,
+    Warning,
+}
+
+/// One row in the restore report: an app/program, its
+/// outcome mark, and an optional SHORT note shown beside
+/// it (never a paragraph below the list).
+#[derive(Clone, Debug)]
+pub struct ReportEntry {
+    pub label: String,
+    pub note: Option<String>,
+    pub status: ReportStatus,
+}
+
+impl ReportEntry {
+    pub fn new(status: ReportStatus, label: impl Into<String>, note: Option<String>) -> Self {
+        Self {
+            label: label.into(),
+            note: note.filter(|n| !n.trim().is_empty()),
+            status,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RestoreReport {
-    pub succeeded: Vec<String>,
-    pub failed: Vec<String>,
-    pub skipped: Vec<String>,
-    pub warnings: Vec<String>,
+    pub entries: Vec<ReportEntry>,
+    /// Warnings are counted separately: one can attach to
+    /// an app that still restored (e.g. window not
+    /// arranged), so it is not always its own row.
+    pub warning_count: usize,
     pub cancelled: bool,
 }
 
 impl RestoreReport {
+    pub fn push(&mut self, status: ReportStatus, label: impl Into<String>, note: Option<String>) {
+        self.entries.push(ReportEntry::new(status, label, note));
+    }
+
+    fn count(&self, status: ReportStatus) -> usize {
+        self.entries.iter().filter(|e| e.status == status).count()
+    }
+
     pub fn summary(&self) -> String {
         if self.cancelled {
             return "Restore cancelled".into();
         }
         format!(
             "{} restored · {} skipped · {} warnings · {} failed",
-            self.succeeded.len(),
-            self.skipped.len(),
-            self.warnings.len(),
-            self.failed.len()
+            self.count(ReportStatus::Restored),
+            self.count(ReportStatus::Skipped),
+            self.warning_count,
+            self.count(ReportStatus::Failed)
         )
     }
 }
 
-/// Friendly, non-technical error text for the UI. Technical
-/// detail goes to the log only.
-pub fn friendly_error(context: &str, err: &std::io::Error) -> String {
+/// Short note for beside the app/file name in the report.
+/// Technical detail goes to the log only.
+pub fn short_error_note(err: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     match err.kind() {
-        NotFound => format!("{context} could not be found. It may have been moved or deleted."),
-        PermissionDenied => format!("Brim doesn't have permission to open {context}."),
-        _ => format!("Brim couldn't open {context}. Check whether it is still installed."),
+        NotFound => "not found — moved or deleted?".into(),
+        PermissionDenied => "no permission to open".into(),
+        _ => "couldn't open — still installed?".into(),
     }
 }
 

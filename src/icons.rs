@@ -82,6 +82,8 @@ fn raster_png(icon: Icon) -> Option<(&'static str, &'static [u8])> {
         Some(("lucide-trash", crate::icon_masks::TRASH))
     } else if std::ptr::eq(icon, data::CLIPBOARD) {
         Some(("lucide-clipboard", crate::icon_masks::CLIPBOARD))
+    } else if std::ptr::eq(icon, data::SAFE) {
+        Some(("lucide-archive", crate::icon_masks::SAFE))
     } else if std::ptr::eq(icon, data::NOTE) {
         Some(("notebook-pen", crate::icon_masks::NOTE))
     } else if std::ptr::eq(icon, data::CAMERA) {
@@ -222,6 +224,13 @@ mod tests {
                 &painter,
                 egui::pos2(80.0, 20.0),
                 NOTE,
+                18.0,
+                egui::Color32::WHITE,
+            );
+            draw(
+                &painter,
+                egui::pos2(100.0, 20.0),
+                SAFE,
                 18.0,
                 egui::Color32::WHITE,
             );

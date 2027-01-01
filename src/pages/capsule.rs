@@ -839,28 +839,71 @@ fn report(ui: &mut egui::Ui, state: &mut CapsuleState, accent: egui::Color32, wi
         return;
     };
     theme::label(ui, theme::body(&report.summary()));
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    // List takes all height left after reserving the Done
+    // row, so Done floats pinned bottom-right of the full
+    // content box and rows never run under it or the nav.
+    let list_h = (ui.available_height() - 42.0).max(30.0);
     egui::ScrollArea::vertical()
-        .max_height((ui.available_height() - 64.0).max(30.0))
+        .max_height(list_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(width - 8.0);
-            for line in &report.succeeded {
-                theme::one_line(ui, theme::dim(&format!("✓ {line}")), width - 16.0);
-            }
-            for line in &report.warnings {
-                theme::one_line(ui, theme::dim(&format!("! {line}")), width - 16.0);
-            }
-            for line in &report.failed {
-                theme::one_line(ui, theme::dim(&format!("✗ {line}")), width - 16.0);
-            }
-            for line in &report.skipped {
-                theme::one_line(ui, theme::faint(&format!("– {line} skipped")), width - 16.0);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            for entry in &report.entries {
+                egui::Frame::new()
+                    .fill(theme::card())
+                    .stroke(egui::Stroke::new(1.0_f32, theme::border()))
+                    .corner_radius(11.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 28.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            match entry.status {
+                                ReportStatus::Restored => {
+                                    icons::ui_icon(ui, icons::CHECK, 15.0, accent)
+                                }
+                                ReportStatus::Failed => {
+                                    icons::ui_icon(ui, icons::CLOSE, 14.0, theme::danger_soft())
+                                }
+                                ReportStatus::Warning => {
+                                    theme::label(
+                                        ui,
+                                        egui::RichText::new("!")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(theme::warning()),
+                                    );
+                                }
+                                ReportStatus::Skipped => {
+                                    theme::label(ui, theme::faint("–"));
+                                }
+                            }
+                            let inner = width - 28.0;
+                            let label_w = (inner * 0.36).min(145.0);
+                            theme::one_line(ui, theme::body(&entry.label), label_w);
+                            if let Some(note) = &entry.note {
+                                let note_w = (inner - label_w - 34.0).max(40.0);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        theme::one_line(ui, theme::faint(note), note_w);
+                                    },
+                                );
+                            }
+                        });
+                    });
             }
         });
-    if theme::button(ui, "Done", theme::Btn::Primary, accent, 0.0) {
-        state.view = View::Overview;
-    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::button_h(ui, "Done", theme::Btn::Primary, accent, 96.0, 34.0) {
+                state.view = View::Overview;
+            }
+        });
+    });
 }
 
 #[cfg(test)]
@@ -933,7 +976,11 @@ mod tests {
                 state: StepState::Done,
             }];
             state.report = Some(RestoreReport {
-                succeeded: vec!["Chrome: 1 tab(s) opened".into()],
+                entries: vec![ReportEntry::new(
+                    ReportStatus::Restored,
+                    "Chrome",
+                    Some("1 tab(s) opened".into()),
+                )],
                 ..Default::default()
             });
             let mut cfg = Config::default();
@@ -1024,6 +1071,97 @@ mod tests {
                 "missing {want:?} in {texts:?}"
             );
         }
+    }
+
+    /// Restore report (1 Jan 2027): one row per app, short
+    /// note beside its app, no paragraph lines, Done
+    /// pinned bottom-right inside 404x178.
+    #[test]
+    fn restore_report_rows_note_and_done_bottom_right() {
+        let ctx = egui::Context::default();
+        let mut state = sample_state();
+        state.view = View::Report;
+        let mut report = RestoreReport::default();
+        report.push(ReportStatus::Restored, "chrome", None);
+        report.push(ReportStatus::Restored, "zen", None);
+        report.push(
+            ReportStatus::Restored,
+            "rustyfiles",
+            Some("started, window not arranged".into()),
+        );
+        report.warning_count = 1;
+        report.push(
+            ReportStatus::Failed,
+            "code",
+            Some("couldn't open — still installed?".into()),
+        );
+        assert_eq!(
+            report.summary(),
+            "3 restored · 0 skipped · 1 warnings · 1 failed"
+        );
+        state.report = Some(report);
+        let mut cfg = Config::default();
+        let accent = egui::Color32::from_rgb(56, 189, 248);
+        let mut texts: Vec<(egui::Pos2, String)> = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(404.0, 178.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.set_max_size(egui::vec2(404.0, 178.0));
+                            let _ = super::ui(ui, &mut state, &mut cfg, accent);
+                        });
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_string())),
+                    _ => None,
+                })
+                .collect();
+        }
+        for (pos, text) in &texts {
+            assert!(
+                pos.x >= -1.0 && pos.x <= 404.0 && pos.y >= -1.0 && pos.y <= 178.0,
+                "text {text:?} outside notch at {pos:?}"
+            );
+            assert!(
+                !text.contains("didn't appear in time"),
+                "paragraph note leaked: {text:?}"
+            );
+        }
+        let pos_of = |want: &str| {
+            texts
+                .iter()
+                .find(|(_, t)| t == want)
+                .map(|(p, _)| *p)
+                .unwrap_or_else(|| panic!("missing {want:?} in {texts:?}"))
+        };
+        // Note sits beside (same row, right of) its app.
+        let app = pos_of("rustyfiles");
+        let note = pos_of("started, window not arranged");
+        assert!(
+            note.x > app.x + 60.0,
+            "note not right of app: {app:?} {note:?}"
+        );
+        assert!(
+            (note.y - app.y).abs() < 6.0,
+            "note not on app row: {app:?} {note:?}"
+        );
+        // Done pinned bottom-right of the content box.
+        let done = pos_of("Done");
+        assert!(done.x > 300.0, "Done not bottom-right: {done:?}");
+        assert!(done.y > 135.0, "Done not at bottom: {done:?}");
     }
 
     // Alias so the test reads clearly.

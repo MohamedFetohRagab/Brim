@@ -8,9 +8,11 @@
 
 <p align="center">
   A customizable Windows notch, built from scratch in Rust.<br>
-  One small pill at the top of your screen for music, notifications,
-  devices, drawing, files, shortcuts, a timer, clipboard history,
-  quick notes, a camera, and more — 13 pages in all.
+  One small pill at the top of your screen that can snapshot your
+  whole desktop workspace and bring it back later, turn your screen
+  into a teaching whiteboard, and keep music, notifications,
+  clipboard history, notes, a camera, and more one hover away —
+  13 pages in all.
 </p>
 
 <p align="center">
@@ -50,76 +52,165 @@ pass straight through to whatever is underneath.
 It is written in Rust with egui (no webview), with performance and
 low memory use as the top priority.
 
-## Features
+## Headline features
+
+### Capsule — save a workspace, restore it later
+
+Capsule is the page Brim is built around. You are in the middle
+of something — a lesson, a project, a pile of browser tabs — and
+you have to close it all. Capsule captures that desktop
+environment so you can bring it back with one click:
+
+- **Capture** the apps you have open, their window positions,
+  sizes, and monitors, the documents they have open where those
+  can be identified, and your browser tabs. Nothing is saved
+  behind your back: capture shows a preview first, and you can
+  untick any app, window, file, or tab before saving. Give the
+  capsule a name and it waits in the Capsule page (up to 50 of
+  them, each with its counts and last-updated time).
+- **Restore** relaunches what is missing and puts windows back
+  where they were, clamped to the monitors you actually have
+  now. Four modes: **All** (open and arrange everything),
+  **Missing only** (leave what is already open alone),
+  **Selected** (pick what comes back), and **Clean** (close
+  other apps first — normal close requests only, never forced,
+  so unsaved work is never thrown away). A checklist shows
+  progress while it works, and the report at the end marks each
+  app restored or not, with a short note beside any app that
+  needs one.
+- **Browser tabs** are opt-in and local. If you enable the
+  Chrome integration in the Capsule page *and* Chrome already
+  exposes its local debugging interface, Brim reads tab titles
+  and URLs from `127.0.0.1` — no extension, no cookies, no
+  passwords, and Brim never starts Chrome with debugging flags
+  or touches your profile. Without it, Chrome is captured as a
+  window only and Brim labels it partial instead of pretending.
+- Capsules store **references only** — app and document paths,
+  tab titles/URLs, window geometry. No document contents, no
+  cookies or tokens, and tab URLs carrying credentials are
+  refused. It is a way back to your setup, not a backup of
+  your files.
+
+Capsule sits third in the page bar by default, right after
+Music and Notifications, because it is the one you reach for
+when the day changes shape.
+
+### Pen — a teaching pen and magnifier over anything
+
+The Pen page turns the whole screen into a whiteboard, built
+for teaching and presenting over whatever is already open:
+
+- Draw on a transparent full-screen overlay with a remembered
+  color and thickness; the pen column sits at the right edge
+  with Lucide outline icons, and starting to draw hides the
+  notch so nothing is in your way.
+- A big eraser (starts at 100 px), right-drag to erase, and
+  Esc, the ✕, or middle-click to exit and bring the notch back.
+- A **magnifier lens** in the same column: a circular ~200 px
+  lens at 2×, scroll to zoom between 1.5× and 4×, one cursor,
+  right-click switches back to the pen. Point at the small
+  print, circle it, keep talking.
+
+## Everything else in the notch
 
 - **Music** — controls whatever Windows is playing (Spotify,
-  YouTube in any browser, any media app): album art that stays in
-  sync with the current track, a seek bar you can click and drag,
-  full-background beat bars while music plays, and clean
-  Spotify/Apple-style transport buttons.
+  YouTube in any browser, any media app): album art that stays
+  in sync with the current track, a seek bar you can click and
+  drag, full-background beat bars while music plays, and clean
+  Spotify/Apple-style transport buttons. No volume slider —
+  Windows and your keyboard already do that.
 - **Notifications** — your real Windows notifications with app
-  icons, a one-second peek when a new one arrives, click a card to
-  open its app (WhatsApp opens WhatsApp), trash / Clear All synced
-  two-way with the Windows Action Center, and an unread bell on
-  the collapsed pill.
-- **Devices** — connected Bluetooth devices with battery
-  percentage where Windows reports it.
-- **Pen** — draw directly on your screen with a transparent
-  full-screen overlay: colors, thickness, a big eraser that starts
-  at 100 px, right-drag to erase, a magnifier lens in the side
-  column, Esc or middle-click to exit.
-- **Shelf** — a safe for files: drag files in (up to 10 MB each,
-  duplicates are refused), drag them back out to any folder or app.
+  icons, a one-second peek when a new one arrives, click a card
+  to open its app (WhatsApp opens WhatsApp), trash / Clear All
+  synced two-way with the Windows Action Center, and an unread
+  bell on the collapsed pill.
+- **Clipboard** — history of what you copy (text, images,
+  files), merged with Windows' own Win+V history where Windows
+  allows reading it: click an item to copy it back, pin
+  favourites to the top, trash or Clear All to delete. Content
+  that password managers mark do-not-store is never captured
+  (see Privacy), and captured history expires after a
+  retention window you choose (24 hours / 7 days / 30 days /
+  forever; 7 days by default, pinned items exempt).
+- **Notes** — quick notes with an in-page editor that never
+  enlarges the notch, pinning, and reminders: presets
+  (15 minutes, an hour, tomorrow) or an exact day and time from
+  a calendar-then-clock picker. When a reminder is due it peeks
+  from the notch with a soft chime and Snooze/Dismiss.
+- **Camera** — live preview with photo and video capture,
+  saved to `Pictures\Brim` by default (folder configurable in
+  Settings), with mirror, grid, countdown, and quality options.
+  The camera runs only while this page is open, and the
+  microphone is opened only while recording video — never for
+  preview or photos (see Privacy).
+- **Shelf** — a holding tray for files: drag files in (up to
+  10 MB each, duplicates are refused), drag them back out to
+  any folder or app.
 - **Apps** — your own shortcut grid with each program's real
   icon: add programs from your installed-apps list (searchable,
   real icons there too), then launch them with one click.
-- **Timer** — countdown timer, Pomodoro (25/5 and 50/10), and a
-  stopwatch with laps; the collapsed pill shows the remaining time.
+- **Devices** — connected Bluetooth devices with battery
+  percentage where Windows reports it.
+- **Timer** — countdown timer, Pomodoro (25/5 and 50/10), and
+  a stopwatch with laps; the collapsed pill shows the
+  remaining time.
 - **Water** — a gentle drink-water reminder with snooze.
-- **Clipboard** — history of what you copy (text, images, files),
-  merged with Windows' own Win+V history where Windows allows
-  reading it: click an item to copy it back, pin favourites to
-  the top, trash or Clear All to delete. Content that password
-  managers mark do-not-store is never captured (see Privacy),
-  and captured history expires after a retention window you
-  choose (24 hours / 7 days / 30 days / forever; 7 days by
-  default, pinned items exempt).
-- **Notes** — quick notes with an in-page editor, pinning, and
-  reminders (presets or an exact day/time from a calendar
-  picker) that peek from the notch when due.
-- **Camera** — live preview with photo and video capture,
-  saved to `Pictures\Brim` by default (folder configurable in
-  Settings). The camera runs only while this page is open, and
-  the microphone is opened only while recording video — never
-  for preview or photos (see Privacy).
-- **Capsule** — save your current desktop environment (apps,
-  window positions/sizes, documents where identifiable, and
-  browser tabs) and restore it later with one click. Capture
-  shows a preview you can trim before saving; restore modes
-  are All, Missing only, Selected, and Clean (normal close,
-  never forced). Chrome tabs are read locally via Chrome's
-  debugging interface **only if you enable the integration
-  and Chrome already exposes it** — no extension, no
-  passwords/cookies, nothing leaves this PC. Without it,
-  Chrome is captured partially (window only) and Brim says so.
 - **HUD peeks** — volume, brightness, Caps/Num Lock, keyboard
   language, charger and low-battery, and microphone-in-use
   indicators slide down from the notch.
-- **Styles** — three looks for the whole notch: Dark, Tinted,
-  and Light, plus an accent-color picker and adjustable panel
-  width/height. Every page except Settings can be shown or
-  hidden and drag-reordered in Settings (Capsule is third
-  by default; Settings always stays last), and a hidden page
-  is fully off — its peeks and reminders stop too. Tinted
-  is a warm translucent-looking
+- **Styles and page order** — three looks for the whole notch
+  (Dark, Tinted, Light), an accent-color picker that every
+  control follows live, and adjustable panel width/height.
+  Every page except Settings can be shown or hidden and
+  drag-reordered in Settings — put Capsule first, bury what
+  you never use; Settings always stays last. A hidden page is
+  fully off: no icon, no background polling, its peeks and
+  reminders stop too. Tinted is a warm translucent-looking
   palette, not real backdrop blur: Windows' DWM blur
   (Mica/Acrylic) paints over the whole transparent,
-  click-through window rectangle instead of just the pill, so it
-  cannot be used here without changing the window architecture.
+  click-through window rectangle instead of just the pill, so
+  it cannot be used here without changing the window
+  architecture.
 - **Idle GIF** — upload your own GIF in Settings and it plays
   in the pill when you are idle, instead of the default mascot.
-- **Settings** — everything above is configurable, and settings
-  persist between runs.
+
+## Brim as a RustyFiles add-on
+
+Brim is being prepared as an optional community add-on for
+[RustyFiles](https://github.com/gelenmedya/rustyfiles), the
+Rust file manager. It stays a separate program either way —
+the add-on listing just lets RustyFiles install, open, update,
+and remove it from **Settings › Add-ons**. Nothing about Brim
+requires RustyFiles, and nothing in RustyFiles requires Brim.
+
+As an add-on, Brim behaves the way the catalogue asks:
+
+- **Appearance follows RustyFiles by default.** Brim reads the
+  live appearance file (`look.json`, via `RUSTYFILES_LOOK`) and
+  follows its theme and accent as they change. If you would
+  rather Brim keep its own look, turn that off in
+  Brim Settings › Appearance. `--theme` and `--lang` launch
+  arguments are accepted, unknown arguments are ignored, and
+  launching with no arguments works the same.
+- **Removal cleans up after itself.** Removing the add-on runs
+  `brim.exe --uninstall`, which removes the sign-in entry and
+  the Brim Start Menu shortcut Brim created and stops a
+  running copy. It is safe to run twice. Your settings and
+  data — notes, clipboard history, shelf files, capsules —
+  live in `%APPDATA%\Brim`, outside the installation folder,
+  and **remain after removal**, so reinstalling picks up where
+  you left off. Delete that folder yourself if you want them
+  gone.
+- **It does not start itself.** Start with Windows is off
+  unless you turn it on in Brim's Settings. No administrator
+  rights are needed at any point, and Brim creates no extra
+  shortcut of its own.
+- **Everything stays local.** No accounts, analytics,
+  telemetry, downloads, or internet requests, and Brim never
+  updates itself — when listed, updates come through
+  RustyFiles. The only socket Brim ever opens is the opt-in,
+  off-by-default, `127.0.0.1`-only Chrome connection described
+  under Capsule above.
 
 ## Install
 
@@ -141,7 +232,9 @@ no install.
 
 Windows Settings > Apps > Brim > Uninstall, or run
 `uninstall.exe` in the install folder. This removes the app, its
-shortcut, settings, and registry entries.
+shortcut, and its registry entries. Settings and data in
+`%APPDATA%\Brim` are left in place (same as add-on removal
+above); delete that folder if you want them gone too.
 
 ## Usage
 
@@ -158,8 +251,13 @@ Settings are stored in `%APPDATA%\Brim\brim.json`
 ## Privacy
 
 Brim is local-first: no accounts, no analytics, no telemetry,
-and **no network calls at all**. Everything below stays on
-your machine, under `%APPDATA%\Brim` unless noted.
+no downloads, and **no internet requests**. The only socket it
+ever opens is opt-in and localhost-only: if you enable the
+Chrome integration in the Capsule page, Brim talks to Chrome's
+local DevTools endpoint on `127.0.0.1` to read tab titles/URLs
+for a capsule (off by default; see Capsule above). Everything
+below stays on your machine, under `%APPDATA%\Brim` unless
+noted.
 
 - **Notifications, media, Bluetooth** — read from Windows on
   your machine to show the Notifications/Music/Devices pages
@@ -195,8 +293,9 @@ your machine, under `%APPDATA%\Brim` unless noted.
   and internal browser pages are never stored.
 - **Notes, shelf, settings** — notes and reminders, shelf file
   copies (up to 10 MB each), pins, and settings persist in
-  `%APPDATA%\Brim` so they survive restarts. Uninstalling
-  removes them.
+  `%APPDATA%\Brim` so they survive restarts and updates.
+  Removing Brim leaves them there; delete the folder to erase
+  them.
 - **Log** — `%APPDATA%\Brim\log.txt` records operational
   facts only (startup, config/worker/registry errors, panics)
   — never notification text, clipboard or note content, or
