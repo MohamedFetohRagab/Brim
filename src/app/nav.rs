@@ -170,7 +170,10 @@ pub(crate) fn fit_widths(widths: &mut [f32], spacing: f32, available: f32) {
     if widths.is_empty() {
         return;
     }
-    let gaps = spacing * (widths.len() as f32 - 1.0);
+    // The centering spacer in nav_row is itself an item, so
+    // egui adds one extra `spacing` before the first pill;
+    // reserve it or an exactly-fitting row spills by spacing.
+    let gaps = spacing * widths.len() as f32;
     let total: f32 = widths.iter().sum();
     let room = (available - gaps).max(0.0);
     if total > room && total > 0.0 {
@@ -245,7 +248,8 @@ pub(crate) fn nav_row(
     let mut rects = Vec::with_capacity(pages.len());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = layout.spacing;
-        let est_w: f32 = widths.iter().sum::<f32>() + (pages.len() as f32 - 1.0) * layout.spacing;
+        // + one spacing: the spacer itself counts as an item.
+        let est_w: f32 = widths.iter().sum::<f32>() + pages.len() as f32 * layout.spacing;
         ui.add_space(((ui.available_width() - est_w) / 2.0).max(0.0));
         for (i, page) in pages.iter().enumerate() {
             let selected = current == *page;
