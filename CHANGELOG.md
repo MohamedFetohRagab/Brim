@@ -3,7 +3,7 @@
 All notable changes to Brim. Versions were built and tested
 iteratively on a real Windows machine.
 
-## Unreleased
+## 1.0.1 — 2027-01-01
 
 - Pages can be drag-reordered in Settings (grip handle or
   ArrowUp/ArrowDown when focused); Capsule is third by
