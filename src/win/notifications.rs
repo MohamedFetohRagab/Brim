@@ -3,7 +3,8 @@
 #[cfg(windows)]
 use super::common::*;
 use crate::state::*;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering as GateOrdering};
+use std::sync::mpsc::{Receiver, SyncSender};
 #[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
@@ -33,157 +34,207 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 //     re-poll, 1.2s poll remains as fallback (two-way sync).
 //  5. One bad toast (logo/binding) must not kill the list:
 //     per-item fallbacks, logo fetch is best-effort.
-pub fn spawn_notifications(tx: Sender<NotifState>, rx: Receiver<NotifCmd>) {
+// Disabled Notifications page = no work (audit): app.rs
+// mirrors cfg.show_notifications here (same gate pattern as
+// win/system.rs). While disabled there is no listener, no
+// RequestAccessAsync prompt, no polling and no snapshots;
+// commands are dropped. Default off so access is never
+// requested before app.rs applies the saved config.
+static NOTIF_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_notifications_enabled(enabled: bool) {
+    NOTIF_ENABLED.store(enabled, GateOrdering::Relaxed);
+}
+
+pub fn spawn_notifications(tx: SyncSender<NotifState>, rx: Receiver<NotifCmd>) {
     std::thread::spawn(move || {
-        unsafe {
-            let _ = windows::Win32::System::WinRT::RoInitialize(
-                windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED,
-            );
+        let reason = notifications_worker(tx, rx);
+        crate::log::warn(&format!("notifications worker exiting: {reason}"));
+    });
+}
+
+fn notifications_worker(tx: SyncSender<NotifState>, rx: Receiver<NotifCmd>) -> &'static str {
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED,
+        );
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::Management::*;
+
+    let changed = Arc::new(AtomicBool::new(true));
+    let mut logo_cache: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut last_items: Vec<NotifItem> = Vec::new();
+    let mut listener: Option<UserNotificationListener> = None;
+    let mut event_token: Option<i64> = None;
+    let mut last_access_request: Option<std::time::Instant> = None;
+    let mut diagnostic: String;
+    let mut was_enabled = false;
+
+    loop {
+        if !NOTIF_ENABLED.load(GateOrdering::Relaxed) {
+            if was_enabled {
+                was_enabled = false;
+                // Tear the listener down so Windows stops
+                // delivering events to a disabled page.
+                if let (Some(l), Some(tok)) = (listener.as_ref(), event_token.take()) {
+                    let _ = l.RemoveNotificationChanged(tok);
+                }
+                listener = None;
+                last_items.clear();
+                logo_cache.clear();
+                crate::log::info("notifications worker disabled; listener stopped");
+            }
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return "command channel closed";
+                }
+                // Commands for a disabled page are dropped.
+                _ => continue,
+            }
         }
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use windows::Foundation::TypedEventHandler;
-        use windows::UI::Notifications::Management::*;
-
-        let changed = Arc::new(AtomicBool::new(true));
-        let mut logo_cache: std::collections::HashMap<String, Vec<u8>> =
-            std::collections::HashMap::new();
-        let mut last_items: Vec<NotifItem> = Vec::new();
-        let mut listener: Option<UserNotificationListener> = None;
-        let mut event_token: Option<i64> = None;
-        let mut last_access_request: Option<std::time::Instant> = None;
-        let mut diagnostic: String;
-
-        loop {
-            // STA message pump (access prompt / events).
-            pump_messages();
-            if listener.is_none() {
-                match UserNotificationListener::Current() {
-                    Ok(l) => {
-                        // Event-driven immediate re-poll.
-                        let flag = changed.clone();
-                        let handler = TypedEventHandler::<
-                            UserNotificationListener,
-                            windows::UI::Notifications::UserNotificationChangedEventArgs,
-                        >::new(move |_, _| {
-                            flag.store(true, Ordering::Relaxed);
-                            Ok(())
-                        });
-                        event_token = l.NotificationChanged(&handler).ok();
-                        listener = Some(l);
+        if !was_enabled {
+            was_enabled = true;
+            // Fresh fetch (and access request, if needed)
+            // as soon as the page is turned back on.
+            changed.store(true, Ordering::Relaxed);
+            last_access_request = None;
+            crate::log::info("notifications worker enabled");
+        }
+        // STA message pump (access prompt / events).
+        pump_messages();
+        if listener.is_none() {
+            match UserNotificationListener::Current() {
+                Ok(l) => {
+                    // Event-driven immediate re-poll.
+                    let flag = changed.clone();
+                    let handler = TypedEventHandler::<
+                        UserNotificationListener,
+                        windows::UI::Notifications::UserNotificationChangedEventArgs,
+                    >::new(move |_, _| {
+                        flag.store(true, Ordering::Relaxed);
+                        Ok(())
+                    });
+                    event_token = l.NotificationChanged(&handler).ok();
+                    listener = Some(l);
+                }
+                Err(e) => {
+                    diagnostic = format!("Listener unavailable: {e}");
+                    let st = NotifState {
+                        access_allowed: false,
+                        access_checked: true,
+                        items: last_items.clone(),
+                        diagnostic: diagnostic.clone(),
+                    };
+                    if !send_latest(&tx, st) {
+                        return "snapshot channel closed";
                     }
-                    Err(e) => {
-                        diagnostic = format!("Listener unavailable: {e}");
-                        let st = NotifState {
-                            access_allowed: false,
-                            access_checked: true,
-                            items: last_items.clone(),
-                            diagnostic: diagnostic.clone(),
-                        };
-                        if tx.send(st).is_err() {
-                            return;
+                    match rx.recv_timeout(Duration::from_millis(2000)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return "command channel closed";
                         }
-                        match rx.recv_timeout(Duration::from_millis(2000)) {
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                            _ => continue,
-                        }
+                        _ => continue,
                     }
                 }
             }
-            // Audit R-3: no unwrap under panic=abort — a
-            // missing listener retries next loop instead of
-            // killing the whole app.
-            let Some(l) = listener.as_ref() else {
-                crate::log::warn("notification listener missing; retrying");
-                match rx.recv_timeout(Duration::from_millis(2000)) {
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                    _ => continue,
+        }
+        // Audit R-3: no unwrap under panic=abort — a
+        // missing listener retries next loop instead of
+        // killing the whole app.
+        let Some(l) = listener.as_ref() else {
+            crate::log::warn("notification listener missing; retrying");
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return "command channel closed";
                 }
+                _ => continue,
+            }
+        };
+        let access = l.GetAccessStatus().ok();
+        let allowed = access == Some(UserNotificationListenerAccessStatus::Allowed);
+        if !allowed
+            && last_access_request
+                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                .unwrap_or(true)
+        {
+            last_access_request = Some(std::time::Instant::now());
+            if let Ok(op) = l.RequestAccessAsync() {
+                let _ = wait_async(&op, Duration::from_secs(10));
+            }
+            changed.store(true, Ordering::Relaxed);
+        }
+
+        if changed.swap(false, Ordering::Relaxed) {
+            if !allowed {
+                // Don't hammer GetNotificationsAsync when
+                // access is off (it errors/times out and
+                // would bury the real diagnostic).
+                diagnostic = format!(
+                    "Access: {} — allow notification access in Windows Settings",
+                    access_label(access)
+                );
+                last_items.clear();
+            } else {
+                match fetch_notifications(l, &mut logo_cache) {
+                    Ok(items) => {
+                        diagnostic = format!(
+                            "Access: {} · {} in Action Center",
+                            access_label(l.GetAccessStatus().ok()),
+                            items.len()
+                        );
+                        last_items = items;
+                    }
+                    Err(msg) => {
+                        diagnostic = msg;
+                        // Keep last known list on transient error.
+                    }
+                }
+            }
+            let st = NotifState {
+                access_allowed: l.GetAccessStatus().ok()
+                    == Some(UserNotificationListenerAccessStatus::Allowed),
+                access_checked: true,
+                items: last_items.clone(),
+                diagnostic: diagnostic.clone(),
             };
-            let access = l.GetAccessStatus().ok();
-            let allowed = access == Some(UserNotificationListenerAccessStatus::Allowed);
-            if !allowed
-                && last_access_request
-                    .map(|t| t.elapsed() >= Duration::from_secs(30))
-                    .unwrap_or(true)
-            {
-                last_access_request = Some(std::time::Instant::now());
-                if let Ok(op) = l.RequestAccessAsync() {
-                    let _ = wait_async(&op, Duration::from_secs(10));
-                }
-                changed.store(true, Ordering::Relaxed);
+            if !send_latest(&tx, st) {
+                return "snapshot channel closed";
             }
+        }
 
-            if changed.swap(false, Ordering::Relaxed) {
-                if !allowed {
-                    // Don't hammer GetNotificationsAsync when
-                    // access is off (it errors/times out and
-                    // would bury the real diagnostic).
-                    diagnostic = format!(
-                        "Access: {} — allow notification access in Windows Settings",
-                        access_label(access)
-                    );
-                    last_items.clear();
-                } else {
-                    match fetch_notifications(l, &mut logo_cache) {
-                        Ok(items) => {
-                            diagnostic = format!(
-                                "Access: {} · {} in Action Center",
-                                access_label(l.GetAccessStatus().ok()),
-                                items.len()
-                            );
-                            last_items = items;
-                        }
-                        Err(msg) => {
-                            diagnostic = msg;
-                            // Keep last known list on transient error.
-                        }
+        // Wait: commands wake us instantly; event flag is
+        // checked every 250ms; fallback poll every 1.2s.
+        let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(cmd) => {
+                    apply_notif_cmd(l, cmd);
+                    changed.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(tok) = event_token {
+                        let _ = l.RemoveNotificationChanged(tok);
                     }
+                    return "command channel closed";
                 }
-                let st = NotifState {
-                    access_allowed: l.GetAccessStatus().ok()
-                        == Some(UserNotificationListenerAccessStatus::Allowed),
-                    access_checked: true,
-                    items: last_items.clone(),
-                    diagnostic: diagnostic.clone(),
-                };
-                if tx.send(st).is_err() {
-                    return;
-                }
-            }
-
-            // Wait: commands wake us instantly; event flag is
-            // checked every 250ms; fallback poll every 1.2s.
-            let deadline = std::time::Instant::now() + Duration::from_millis(1200);
-            loop {
-                match rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(cmd) => {
-                        apply_notif_cmd(l, cmd);
+                Err(_) => {
+                    pump_messages();
+                    if changed.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
                         changed.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        if let Some(tok) = event_token {
-                            let _ = l.RemoveNotificationChanged(tok);
-                        }
-                        return;
-                    }
-                    Err(_) => {
-                        pump_messages();
-                        if changed.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline
-                        {
-                            changed.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    }
                 }
             }
-            while let Ok(cmd) = rx.try_recv() {
-                apply_notif_cmd(l, cmd);
-                changed.store(true, Ordering::Relaxed);
-            }
         }
-    });
+        while let Ok(cmd) = rx.try_recv() {
+            apply_notif_cmd(l, cmd);
+            changed.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn access_label(

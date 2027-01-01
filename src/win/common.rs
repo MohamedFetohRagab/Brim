@@ -2,7 +2,7 @@
 #![allow(unused_imports)]
 #[cfg(windows)]
 use crate::state::*;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 #[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
@@ -11,6 +11,19 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Bounded(1) snapshot channel send (audit: snapshot queues
+/// must not grow while the UI is busy/idle). Full means the
+/// consumer has not taken the previous snapshot yet: drop the
+/// new one, the next poll/frame re-sends fresher state, so
+/// the queue never holds more than one snapshot. Returns
+/// false only when the consumer is gone (worker should exit).
+pub(super) fn send_latest<T>(tx: &SyncSender<T>, value: T) -> bool {
+    match tx.try_send(value) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
 
 pub(super) fn format_hm(hour: u16, minute: u16, twelve: bool) -> String {
     if twelve {

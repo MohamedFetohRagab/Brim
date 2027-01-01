@@ -3,7 +3,7 @@
 #[cfg(windows)]
 use super::common::*;
 use crate::state::*;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 #[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
@@ -23,14 +23,15 @@ const ID_TOGGLE: usize = 1002;
 const ID_QUIT: usize = 1003;
 
 struct TrayState {
-    tx: Sender<TrayCmd>,
+    tx: SyncSender<TrayCmd>,
 }
 
-pub fn spawn_tray(tx: Sender<TrayCmd>) {
+pub fn spawn_tray(tx: SyncSender<TrayCmd>) {
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Shell::*;
         let Ok(hmodule) = GetModuleHandleW(None) else {
+            crate::log::error("tray worker exiting: GetModuleHandleW failed");
             return;
         };
         let hinstance: HINSTANCE = hmodule.into();
@@ -42,6 +43,7 @@ pub fn spawn_tray(tx: Sender<TrayCmd>) {
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
+            crate::log::error("tray worker exiting: RegisterClassW failed");
             return;
         }
         let state = Box::new(TrayState { tx });
@@ -60,6 +62,9 @@ pub fn spawn_tray(tx: Sender<TrayCmd>) {
             Some(hinstance),
             Some(state_ptr as *const core::ffi::c_void),
         ) else {
+            // Reclaim the state box; the window never took it.
+            drop(Box::from_raw(state_ptr));
+            crate::log::error("tray worker exiting: CreateWindowExW failed");
             return;
         };
         let mut nid = NOTIFYICONDATAW {
@@ -89,7 +94,28 @@ pub fn spawn_tray(tx: Sender<TrayCmd>) {
             DispatchMessageW(&msg);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = DestroyWindow(hwnd);
+        drop(Box::from_raw(state_ptr));
+        crate::log::warn("tray worker exiting: message loop ended");
     });
+}
+
+/// Bounded command channel: a full queue means the UI has
+/// not drained 32 tray commands, so dropping (loudly) beats
+/// growing without bound. Never drop silently.
+unsafe fn send_tray_cmd(state: *const TrayState, cmd: TrayCmd) {
+    if state.is_null() {
+        return;
+    }
+    match (*state).tx.try_send(cmd) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            crate::log::warn("tray command channel full; dropping tray command");
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            crate::log::warn("tray command channel closed; dropping tray command");
+        }
+    }
 }
 
 /// Build a 32x32 HICON from the embedded app icon PNG.
@@ -159,9 +185,7 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_HOTKEY => {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayState;
-            if !state.is_null() {
-                let _ = (*state).tx.send(TrayCmd::Open);
-            }
+            send_tray_cmd(state, TrayCmd::Open);
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -175,7 +199,7 @@ unsafe extern "system" fn tray_wndproc(
                     _ => None,
                 };
                 if let Some(cmd) = cmd {
-                    let _ = (*state).tx.send(cmd);
+                    send_tray_cmd(state, cmd);
                 }
             }
             LRESULT(0)

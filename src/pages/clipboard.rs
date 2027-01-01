@@ -146,7 +146,7 @@ pub fn ui(
         } else {
             (
                 "Nothing copied yet",
-                "Copy text, an image or files anywhere in Windows — it shows here and in Win+V.",
+                "Copy text, an image or files anywhere in Windows — it shows here and in Win+V. Private copies from password managers are never recorded.",
             )
         };
         theme::empty_state(ui, icons::CLIPBOARD, title, body, accent);

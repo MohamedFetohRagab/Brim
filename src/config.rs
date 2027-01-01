@@ -14,6 +14,12 @@ pub struct Config {
     pub show_shelf: bool,
     #[serde(default = "default_true")]
     pub show_clipboard: bool,
+    /// Clipboard retention days for Brim-captured history:
+    /// 1, 7 (default), 30, or 0 = forever. Pinned entries
+    /// are exempt. Opt-out (password-manager) copies are
+    /// never captured at any setting.
+    #[serde(default = "default_clipboard_retention_days")]
+    pub clipboard_retention_days: u32,
     #[serde(default = "default_true")]
     pub show_notes: bool,
     #[serde(default = "default_true")]
@@ -108,6 +114,22 @@ pub struct Config {
 fn default_true() -> bool {
     true
 }
+fn default_clipboard_retention_days() -> u32 {
+    crate::state::CLIP_RETENTION_DEFAULT_DAYS
+}
+
+/// Current retention setting, read fresh from brim.json so
+/// the clipboard worker honours a Settings change without
+/// app.rs having to forward it. Missing/corrupt config
+/// falls back to the default (never to "forever").
+pub fn clipboard_retention_days() -> u32 {
+    let days = std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+        .map(|c| c.clipboard_retention_days)
+        .unwrap_or_else(default_clipboard_retention_days);
+    crate::state::clip_retention_normalized(days)
+}
 fn default_notes_color() -> [u8; 3] {
     [56, 189, 248]
 }
@@ -127,6 +149,7 @@ impl Default for Config {
             show_shortcuts: true,
             show_shelf: true,
             show_clipboard: true,
+            clipboard_retention_days: default_clipboard_retention_days(),
             show_notes: true,
             show_camera: true,
             camera_folder: String::new(),
@@ -462,6 +485,8 @@ impl Config {
         };
         self.notes_font_size = self.notes_font_size.clamp(11.0, 17.0);
         self.notes_sort = self.notes_sort.min(2);
+        self.clipboard_retention_days =
+            crate::state::clip_retention_normalized(self.clipboard_retention_days);
         self.notes_default_reminder_mins = match self.notes_default_reminder_mins {
             15 | 60 | 180 | 1440 => self.notes_default_reminder_mins,
             _ => 0,
@@ -517,6 +542,10 @@ impl Config {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoredClip {
+    /// Capture time (unix seconds); absent/0 in pre-retention
+    /// files, stamped at first load (see ClipboardHistory).
+    #[serde(default)]
+    pub captured_unix: i64,
     pub text: Option<String>,
     pub html_b64: Option<String>,
     pub rtf_b64: Option<String>,
@@ -593,6 +622,7 @@ pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
 impl From<&crate::state::CapturedClip> for StoredClip {
     fn from(c: &crate::state::CapturedClip) -> Self {
         Self {
+            captured_unix: c.captured_unix,
             text: c.text.clone(),
             html_b64: c.html.as_deref().map(b64_encode),
             rtf_b64: c.rtf.as_deref().map(b64_encode),
@@ -604,6 +634,7 @@ impl From<&crate::state::CapturedClip> for StoredClip {
 impl From<&StoredClip> for crate::state::CapturedClip {
     fn from(s: &StoredClip) -> Self {
         Self {
+            captured_unix: s.captured_unix,
             text: s.text.clone(),
             html: s.html_b64.as_deref().and_then(b64_decode),
             rtf: s.rtf_b64.as_deref().and_then(b64_decode),
@@ -622,12 +653,24 @@ impl ClipboardHistory {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // Legacy entries have no timestamp: stamp them now
+        // so retention runs from migration, not from an
+        // unknown copy date that would delete them on
+        // upgrade. The worker saves after load+prune, which
+        // persists the stamp.
+        let now = crate::state::now_unix();
         stored
             .entries
             .iter()
             .map(crate::state::CapturedClip::from)
             .filter(|c| !c.is_empty())
             .take(25)
+            .map(|mut c| {
+                if c.captured_unix <= 0 {
+                    c.captured_unix = now;
+                }
+                c
+            })
             .collect()
     }
     pub fn save(entries: &[crate::state::CapturedClip]) {
@@ -674,12 +717,47 @@ impl ClipboardHistory {
 /// re-read or the WinRT merge. Persisted like pins/history.
 /// A genuine new copy of the same content clears its
 /// tombstone in the worker (re-copy brings it back).
+/// Hash-only (audit H2): only identity hashes are stored.
+/// `kind`/`preview_norm` are legacy fields from the first
+/// tombstone format — read once for migration (the preview
+/// is converted to its hash, preserving delete-sync) and
+/// never serialized again, so the migrated file retains no
+/// deleted content.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoredTombstone {
     pub hashes: Vec<String>,
+    #[serde(default, skip_serializing)]
     pub kind: String,
+    #[serde(default, skip_serializing)]
     pub preview_norm: String,
+}
+
+fn tombstone_from_stored(e: &StoredTombstone) -> crate::state::ClipTombstone {
+    let mut hashes: Vec<u64> = e
+        .hashes
+        .iter()
+        .filter_map(|h| u64::from_str_radix(h, 16).ok())
+        .filter(|h| *h != 0)
+        .collect();
+    // Legacy preview -> its normalized-preview hash, the
+    // same identity hash matching computes from a live
+    // item, so old tombstones keep blocking reappearance
+    // without the preview text surviving migration.
+    if let Some(h) = crate::state::clip_legacy_preview_hash(&e.kind, &e.preview_norm) {
+        hashes.push(h);
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    crate::state::ClipTombstone { hashes }
+}
+
+fn stored_from_tombstone(t: &crate::state::ClipTombstone) -> StoredTombstone {
+    StoredTombstone {
+        hashes: t.hashes.iter().map(|h| format!("{h:x}")).collect(),
+        kind: String::new(),
+        preview_norm: String::new(),
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -697,45 +775,31 @@ impl ClipboardDeleted {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        stored
+        let legacy = stored
+            .entries
+            .iter()
+            .any(|e| !e.preview_norm.is_empty() || !e.kind.is_empty());
+        let entries: Vec<crate::state::ClipTombstone> = stored
             .entries
             .iter()
             .take(100)
-            .map(|e| crate::state::ClipTombstone {
-                hashes: e
-                    .hashes
-                    .iter()
-                    .filter_map(|h| u64::from_str_radix(h, 16).ok())
-                    .filter(|h| *h != 0)
-                    .collect(),
-                kind: match e.kind.as_str() {
-                    "text" => Some(crate::state::ClipKind::Text),
-                    "image" => Some(crate::state::ClipKind::Image),
-                    "files" => Some(crate::state::ClipKind::Files),
-                    "other" => Some(crate::state::ClipKind::Other),
-                    _ => None,
-                },
-                preview_norm: e.preview_norm.clone(),
-            })
-            .filter(|t| !t.hashes.is_empty() || !t.preview_norm.is_empty())
-            .collect()
+            .map(tombstone_from_stored)
+            .filter(|t| !t.hashes.is_empty())
+            .collect();
+        if legacy {
+            // Migrate in place: rewrite hash-only so deleted
+            // previews do not linger on disk until the next
+            // delete happens to save.
+            Self::save(&entries);
+        }
+        entries
     }
     pub fn save(entries: &[crate::state::ClipTombstone]) {
         let stored = Self {
             entries: entries
                 .iter()
                 .take(100)
-                .map(|t| StoredTombstone {
-                    hashes: t.hashes.iter().map(|h| format!("{h:x}")).collect(),
-                    kind: match t.kind {
-                        Some(crate::state::ClipKind::Text) => "text".into(),
-                        Some(crate::state::ClipKind::Image) => "image".into(),
-                        Some(crate::state::ClipKind::Files) => "files".into(),
-                        Some(crate::state::ClipKind::Other) => "other".into(),
-                        None => String::new(),
-                    },
-                    preview_norm: t.preview_norm.clone(),
-                })
+                .map(stored_from_tombstone)
                 .collect(),
         };
         let path = Self::path();
@@ -904,6 +968,7 @@ mod tests {
     #[test]
     fn clipboard_history_entry_roundtrip() {
         let clip = crate::state::CapturedClip {
+            captured_unix: 1_800_000_000,
             text: Some("héllo".into()),
             html: Some(b"<b>x</b>".to_vec()),
             rtf: None,
@@ -917,15 +982,76 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_deleted_roundtrip() {
-        let stored = StoredTombstone {
-            hashes: vec!["abc123".into()],
-            kind: "text".into(),
-            preview_norm: "hello world".into(),
+    fn clipboard_deleted_roundtrip_is_hash_only() {
+        let tomb = crate::state::ClipTombstone {
+            hashes: vec![0xabc123, 0xdef456],
         };
-        let text = serde_json::to_string(&stored).unwrap();
+        let text = serde_json::to_string(&stored_from_tombstone(&tomb)).unwrap();
+        // No preview/content fields are ever written.
+        assert!(!text.contains("preview"), "{text}");
+        assert!(!text.contains("kind"), "{text}");
         let back: StoredTombstone = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.hashes, vec!["abc123".to_string()]);
-        assert_eq!(back.preview_norm, "hello world");
+        assert_eq!(tombstone_from_stored(&back), tomb);
+    }
+    #[test]
+    fn legacy_tombstone_preview_migrates_to_hash() {
+        // Pre-audit file: preview retained on disk. Migration
+        // converts it to the normalized-preview hash (so the
+        // deleted item still cannot reappear) and the
+        // re-serialized form contains no preview text.
+        let legacy: StoredTombstone = serde_json::from_str(
+            r#"{"hashes":["abc123"],"kind":"text","preview_norm":"my secret password"}"#,
+        )
+        .unwrap();
+        let tomb = tombstone_from_stored(&legacy);
+        assert!(tomb.hashes.contains(&0xabc123));
+        let preview_hash =
+            crate::state::clip_legacy_preview_hash("text", "my secret password").unwrap();
+        assert!(tomb.hashes.contains(&preview_hash));
+        let migrated = serde_json::to_string(&stored_from_tombstone(&tomb)).unwrap();
+        assert!(!migrated.contains("secret"), "{migrated}");
+        assert!(!migrated.contains("preview_norm"), "{migrated}");
+        // Preview-only legacy tombstone survives as hash-only.
+        let only: StoredTombstone =
+            serde_json::from_str(r#"{"hashes":[],"kind":"files","preview_norm":"a.txt"}"#).unwrap();
+        assert_eq!(tombstone_from_stored(&only).hashes.len(), 1);
+    }
+    #[test]
+    fn clipboard_retention_defaults_and_legacy_config() {
+        assert_eq!(
+            Config::default().clipboard_retention_days,
+            crate::state::CLIP_RETENTION_DEFAULT_DAYS
+        );
+        // Config written before the field existed -> 7 days.
+        let cfg: Config = serde_json::from_str(r#"{"show_clipboard":true}"#).unwrap();
+        assert_eq!(
+            cfg.clipboard_retention_days,
+            crate::state::CLIP_RETENTION_DEFAULT_DAYS
+        );
+        // Stored choice round-trips; clamp normalizes junk.
+        let mut cfg = Config {
+            clipboard_retention_days: 30,
+            ..Default::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.clipboard_retention_days, 30);
+        cfg.clipboard_retention_days = 14;
+        cfg.clamp();
+        assert_eq!(
+            cfg.clipboard_retention_days,
+            crate::state::CLIP_RETENTION_DEFAULT_DAYS
+        );
+        cfg.clipboard_retention_days = 0; // forever stays
+        cfg.clamp();
+        assert_eq!(cfg.clipboard_retention_days, 0);
+    }
+    #[test]
+    fn legacy_history_entry_without_timestamp_parses() {
+        let stored: StoredClip = serde_json::from_str(r#"{"text":"old copy","files":[]}"#).unwrap();
+        assert_eq!(stored.captured_unix, 0);
+        assert_eq!(
+            crate::state::CapturedClip::from(&stored).text.as_deref(),
+            Some("old copy")
+        );
     }
 }

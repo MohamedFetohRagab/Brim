@@ -48,6 +48,31 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
             });
             ui.add_space(theme::SPACE_MD);
 
+            // Clipboard retention (audit H1): captured history
+            // expires after this; pinned items are kept, and
+            // password-manager opt-out copies are never
+            // recorded at any setting.
+            theme::label(ui, theme::section("Clipboard"));
+            ui.add_space(7.0);
+            theme::card_frame().show(ui, |ui| {
+                choice_row_u32(
+                    ui,
+                    "Keep history",
+                    &[(1, "24h"), (7, "7d"), (30, "30d"), (0, "Forever")],
+                    &mut cfg.clipboard_retention_days,
+                    accent,
+                    &mut changed,
+                );
+                ui.add_space(3.0);
+                theme::label(
+                    ui,
+                    theme::faint(
+                        "Pinned items are kept. Copies marked private by password managers are never recorded.",
+                    ),
+                );
+            });
+            ui.add_space(theme::SPACE_MD);
+
             // Camera save folder (1 Jan 2027): picker +
             // current path; empty config = Pictures\\Brim.
             theme::label(ui, theme::section("Camera"));

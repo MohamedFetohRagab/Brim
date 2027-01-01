@@ -3,7 +3,8 @@
 #[cfg(windows)]
 use super::common::*;
 use crate::state::*;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 #[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
@@ -85,49 +86,121 @@ fn ordered_sessions(
 }
 
 // ---------- Media (any app) ----------
-pub fn spawn_media(tx: Sender<MediaState>, rx: Receiver<MediaCmd>) {
+// Disabled Music page = no work (audit): app.rs mirrors
+// cfg.show_music here (same gate pattern as win/system.rs).
+// The collapsed pill/volume peek also only consume media
+// state when the Music page is enabled (peek_allowed), so
+// gating on show_music alone loses nothing. While disabled
+// the worker parks on the command channel: no GSMTC session
+// queries, no snapshots, commands dropped. Default off so
+// nothing polls before app.rs applies the saved config.
+static MEDIA_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_media_enabled(enabled: bool) {
+    MEDIA_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn spawn_media(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) {
     std::thread::spawn(move || {
-        ro_init_mta();
-        use windows::Media::Control::*;
-        let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .and_then(|op| op.get())
-        {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        let mut art = ArtTracker::default();
-        let mut last_thumb: Option<Vec<u8>> = None;
-        let clock = std::time::Instant::now();
-        loop {
+        let reason = media_worker(tx, rx);
+        crate::log::warn(&format!("media worker exiting: {reason}"));
+    });
+}
+
+fn media_worker(tx: SyncSender<MediaState>, rx: Receiver<MediaCmd>) -> &'static str {
+    ro_init_mta();
+    use windows::Media::Control::*;
+    // Created lazily on first enable: a disabled page
+    // must not even request the GSMTC manager.
+    let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+    let mut manager_fail_logged = false;
+    let mut was_enabled = false;
+    let mut art = ArtTracker::default();
+    let mut last_thumb: Option<Vec<u8>> = None;
+    let clock = std::time::Instant::now();
+    loop {
+        if !MEDIA_ENABLED.load(Ordering::Relaxed) {
+            if was_enabled {
+                was_enabled = false;
+                art.clear();
+                last_thumb = None;
+                crate::log::info("media worker disabled; polling stopped");
+            }
             match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(cmd) => {
-                    // v20: order sessions playing-first (current
-                    // session first among equals) so commands
-                    // and display target the same session even
-                    // when a paused app lingers in the list.
-                    let sessions = ordered_sessions(&manager);
-                    match cmd {
-                        MediaCmd::Next | MediaCmd::Previous => {
-                            let next = matches!(cmd, MediaCmd::Next);
-                            let accepted = sessions.iter().any(|session| {
-                                let op = if next {
-                                    session.TrySkipNextAsync()
-                                } else {
-                                    session.TrySkipPreviousAsync()
-                                };
-                                op.and_then(|o| o.get()).unwrap_or(false)
-                            });
-                            if !accepted {
-                                send_media_key(if next { 0xB0 } else { 0xB1 });
-                            }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return "command channel closed";
+                }
+                // Commands for a disabled page are dropped.
+                _ => continue,
+            }
+        }
+        if !was_enabled {
+            was_enabled = true;
+            crate::log::info("media worker enabled");
+        }
+        if manager.is_none() {
+            let requested = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .map_err(|e| format!("{e}"))
+                .and_then(|op| wait_async(&op, Duration::from_secs(5)));
+            match requested {
+                Ok(m) => {
+                    if manager_fail_logged {
+                        crate::log::info("media session manager recovered");
+                        manager_fail_logged = false;
+                    }
+                    manager = Some(m);
+                }
+                Err(e) => {
+                    // Initial failure used to kill the
+                    // thread silently; log it and retry
+                    // while enabled instead of dying.
+                    if !manager_fail_logged {
+                        crate::log::error(&format!(
+                            "media session manager request failed: {e}; retrying"
+                        ));
+                        manager_fail_logged = true;
+                    }
+                    match rx.recv_timeout(Duration::from_secs(1)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return "command channel closed";
                         }
-                        MediaCmd::PlayPause | MediaCmd::Seek(_) => {
-                            let mut done = false;
-                            for session in &sessions {
-                                if done {
-                                    break;
-                                }
-                                done = match cmd {
+                        _ => continue,
+                    }
+                }
+            }
+        }
+        let Some(manager) = manager.as_ref() else {
+            continue;
+        };
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(cmd) => {
+                // v20: order sessions playing-first (current
+                // session first among equals) so commands
+                // and display target the same session even
+                // when a paused app lingers in the list.
+                let sessions = ordered_sessions(manager);
+                match cmd {
+                    MediaCmd::Next | MediaCmd::Previous => {
+                        let next = matches!(cmd, MediaCmd::Next);
+                        let accepted = sessions.iter().any(|session| {
+                            let op = if next {
+                                session.TrySkipNextAsync()
+                            } else {
+                                session.TrySkipPreviousAsync()
+                            };
+                            op.and_then(|o| o.get()).unwrap_or(false)
+                        });
+                        if !accepted {
+                            send_media_key(if next { 0xB0 } else { 0xB1 });
+                        }
+                    }
+                    MediaCmd::PlayPause | MediaCmd::Seek(_) => {
+                        let mut done = false;
+                        for session in &sessions {
+                            if done {
+                                break;
+                            }
+                            done = match cmd {
                                     MediaCmd::PlayPause => session
                                         .GetPlaybackInfo()
                                         .and_then(|i| i.PlaybackStatus())
@@ -153,148 +226,149 @@ pub fn spawn_media(tx: Sender<MediaState>, rx: Receiver<MediaCmd>) {
                                     }
                                     _ => unreachable!(),
                                 };
-                            }
                         }
                     }
-                    // v14: fall through to an immediate state
-                    // poll. The old `continue` starved state
-                    // updates during drag-seek commands, so
-                    // the bar/times froze then jumped.
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(_) => {}
+                // v14: fall through to an immediate state
+                // poll. The old `continue` starved state
+                // updates during drag-seek commands, so
+                // the bar/times froze then jumped.
             }
-            let mut st = MediaState::default();
-            // v20 session selection: prefer a PLAYING session
-            // (the current one if it is playing); fall back to
-            // the current session, then any session. Display,
-            // art and controls must all come from this one
-            // session — mixing a paused app's session with the
-            // playing app's is how title/art can disagree.
-            let session = ordered_sessions(&manager).into_iter().next();
-            if let Some(session) = session {
-                st.has_session = true;
-                let raw_id = session
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                st.source_app = friendly_app(&raw_id);
-                // Playing state first: timeline Position is the
-                // position AS OF LastUpdatedTime, and browsers
-                // update it rarely — using it raw made the seek
-                // bar lag the song by tens of seconds (user
-                // 28 Dec: song at 1:00, bar at 0:30). Age it by
-                // wall-clock time since LastUpdatedTime.
-                if let Ok(info) = session.GetPlaybackInfo() {
-                    st.seek_enabled = info
-                        .Controls()
-                        .and_then(|c| c.IsPlaybackPositionEnabled())
-                        .unwrap_or(false);
-                    if let Ok(s) = info.PlaybackStatus() {
-                        st.playing =
-                            s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-                    }
-                }
-                if let Ok(timeline) = session.GetTimelineProperties() {
-                    let mut pos = timeline
-                        .Position()
-                        .map(|t| t.Duration as f64 / 1e7)
-                        .unwrap_or(0.0);
-                    if st.playing {
-                        if let Ok(updated) = timeline.LastUpdatedTime() {
-                            // DateTime.UniversalTime: 100ns ticks
-                            // since 1601-01-01 UTC.
-                            let now_ticks = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| {
-                                    (d.as_secs() + 11_644_473_600) * 10_000_000
-                                        + u64::from(d.subsec_nanos()) / 100
-                                })
-                                .unwrap_or(0) as i64;
-                            let age = (now_ticks - updated.UniversalTime) as f64 / 1e7;
-                            if (0.0..=3600.0).contains(&age) {
-                                pos += age;
-                            }
-                        }
-                    }
-                    let end = timeline
-                        .EndTime()
-                        .map(|t| t.Duration as f64 / 1e7)
-                        .unwrap_or(0.0);
-                    let start = timeline
-                        .StartTime()
-                        .map(|t| t.Duration as f64 / 1e7)
-                        .unwrap_or(0.0);
-                    if end > start {
-                        st.duration_secs = end - start;
-                        st.position_secs = (pos - start).clamp(0.0, st.duration_secs);
-                    }
-                }
-                if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|o| o.get()) {
-                    st.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-                    st.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-                    let album = props
-                        .AlbumTitle()
-                        .map(|v| v.to_string())
-                        .unwrap_or_default();
-                    st.album = album.clone();
-                    // Raw AUMID in the key (not the friendly
-                    // name): two browser profiles/apps that map
-                    // to the same friendly name must not share
-                    // a track identity.
-                    let key = format!("{}|{}|{}|{}", raw_id, st.title, st.artist, album);
-                    let now = clock.elapsed().as_secs_f64();
-                    if art.observe(&key, now) {
-                        last_thumb = None;
-                    }
-                    if art.fetch_due(now) {
-                        let generation = art.generation;
-                        art.mark_fetch(now);
-                        let fetched = props
-                            .Thumbnail()
-                            .ok()
-                            .and_then(|t| read_thumbnail(&t))
-                            .filter(|bytes| image::load_from_memory(bytes).is_ok());
-                        if let Some(bytes) = fetched {
-                            // Re-read properties AFTER the fetch:
-                            // if the track moved on while the
-                            // stream was reading, discard.
-                            let key_after = session
-                                .TryGetMediaPropertiesAsync()
-                                .and_then(|o| o.get())
-                                .map(|p| {
-                                    format!(
-                                        "{}|{}|{}|{}",
-                                        raw_id,
-                                        p.Title().map(|s| s.to_string()).unwrap_or_default(),
-                                        p.Artist().map(|s| s.to_string()).unwrap_or_default(),
-                                        p.AlbumTitle().map(|v| v.to_string()).unwrap_or_default()
-                                    )
-                                })
-                                .unwrap_or_default();
-                            if art.accept(generation, &key_after, &bytes).is_some() {
-                                last_thumb = Some(bytes);
-                            }
-                        }
-                    }
-                    st.thumbnail_key = art.key.clone();
-                    st.thumbnail_generation = art.generation;
-                    st.thumbnail_revision = art.revision;
-                    st.thumbnail_png = if art.revision != 0 {
-                        last_thumb.clone()
-                    } else {
-                        None
-                    };
-                }
-            } else {
-                art.clear();
-                last_thumb = None;
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return "command channel closed";
             }
-            if tx.send(st).is_err() {
-                return;
-            }
+            Err(_) => {}
         }
-    });
+        let mut st = MediaState::default();
+        // v20 session selection: prefer a PLAYING session
+        // (the current one if it is playing); fall back to
+        // the current session, then any session. Display,
+        // art and controls must all come from this one
+        // session — mixing a paused app's session with the
+        // playing app's is how title/art can disagree.
+        let session = ordered_sessions(manager).into_iter().next();
+        if let Some(session) = session {
+            st.has_session = true;
+            let raw_id = session
+                .SourceAppUserModelId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            st.source_app = friendly_app(&raw_id);
+            // Playing state first: timeline Position is the
+            // position AS OF LastUpdatedTime, and browsers
+            // update it rarely — using it raw made the seek
+            // bar lag the song by tens of seconds (user
+            // 28 Dec: song at 1:00, bar at 0:30). Age it by
+            // wall-clock time since LastUpdatedTime.
+            if let Ok(info) = session.GetPlaybackInfo() {
+                st.seek_enabled = info
+                    .Controls()
+                    .and_then(|c| c.IsPlaybackPositionEnabled())
+                    .unwrap_or(false);
+                if let Ok(s) = info.PlaybackStatus() {
+                    st.playing =
+                        s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                }
+            }
+            if let Ok(timeline) = session.GetTimelineProperties() {
+                let mut pos = timeline
+                    .Position()
+                    .map(|t| t.Duration as f64 / 1e7)
+                    .unwrap_or(0.0);
+                if st.playing {
+                    if let Ok(updated) = timeline.LastUpdatedTime() {
+                        // DateTime.UniversalTime: 100ns ticks
+                        // since 1601-01-01 UTC.
+                        let now_ticks = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| {
+                                (d.as_secs() + 11_644_473_600) * 10_000_000
+                                    + u64::from(d.subsec_nanos()) / 100
+                            })
+                            .unwrap_or(0) as i64;
+                        let age = (now_ticks - updated.UniversalTime) as f64 / 1e7;
+                        if (0.0..=3600.0).contains(&age) {
+                            pos += age;
+                        }
+                    }
+                }
+                let end = timeline
+                    .EndTime()
+                    .map(|t| t.Duration as f64 / 1e7)
+                    .unwrap_or(0.0);
+                let start = timeline
+                    .StartTime()
+                    .map(|t| t.Duration as f64 / 1e7)
+                    .unwrap_or(0.0);
+                if end > start {
+                    st.duration_secs = end - start;
+                    st.position_secs = (pos - start).clamp(0.0, st.duration_secs);
+                }
+            }
+            if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|o| o.get()) {
+                st.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
+                st.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+                let album = props
+                    .AlbumTitle()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                st.album = album.clone();
+                // Raw AUMID in the key (not the friendly
+                // name): two browser profiles/apps that map
+                // to the same friendly name must not share
+                // a track identity.
+                let key = format!("{}|{}|{}|{}", raw_id, st.title, st.artist, album);
+                let now = clock.elapsed().as_secs_f64();
+                if art.observe(&key, now) {
+                    last_thumb = None;
+                }
+                if art.fetch_due(now) {
+                    let generation = art.generation;
+                    art.mark_fetch(now);
+                    let fetched = props
+                        .Thumbnail()
+                        .ok()
+                        .and_then(|t| read_thumbnail(&t))
+                        .filter(|bytes| image::load_from_memory(bytes).is_ok());
+                    if let Some(bytes) = fetched {
+                        // Re-read properties AFTER the fetch:
+                        // if the track moved on while the
+                        // stream was reading, discard.
+                        let key_after = session
+                            .TryGetMediaPropertiesAsync()
+                            .and_then(|o| o.get())
+                            .map(|p| {
+                                format!(
+                                    "{}|{}|{}|{}",
+                                    raw_id,
+                                    p.Title().map(|s| s.to_string()).unwrap_or_default(),
+                                    p.Artist().map(|s| s.to_string()).unwrap_or_default(),
+                                    p.AlbumTitle().map(|v| v.to_string()).unwrap_or_default()
+                                )
+                            })
+                            .unwrap_or_default();
+                        if art.accept(generation, &key_after, &bytes).is_some() {
+                            last_thumb = Some(bytes);
+                        }
+                    }
+                }
+                st.thumbnail_key = art.key.clone();
+                st.thumbnail_generation = art.generation;
+                st.thumbnail_revision = art.revision;
+                st.thumbnail_png = if art.revision != 0 {
+                    last_thumb.clone()
+                } else {
+                    None
+                };
+            }
+        } else {
+            art.clear();
+            last_thumb = None;
+        }
+        if !send_latest(&tx, st) {
+            return "snapshot channel closed";
+        }
+    }
 }
 
 fn send_media_key(vk: u16) {

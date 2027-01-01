@@ -221,7 +221,13 @@ pub struct ClipState {
 pub enum ClipCmd {
     /// Disabled page = no background work at all: the worker
     /// unregisters its HistoryChanged handler and idles.
+    /// Enabling seeds the last-seen clipboard sequence and
+    /// baselines pre-existing WinRT history ids without
+    /// capturing/storing anything (audit H3): only copies made
+    /// after enable are captured.
     SetEnabled(bool),
+    /// Re-read WinRT history / prune expired captures. Refresh
+    /// never captures whatever is currently on the clipboard.
     Refresh,
     Use(String),
     Delete(String),
@@ -268,6 +274,12 @@ pub fn clip_sorted(items: &[ClipItem], pins: &[String]) -> Vec<ClipItem> {
 /// + text), so they live together in one entry.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct CapturedClip {
+    /// Unix seconds when Brim captured (or last re-copied /
+    /// restored) this entry; 0 = unknown (pre-retention files,
+    /// stamped at first load so the retention clock starts at
+    /// migration instead of deleting history on upgrade).
+    /// Never part of the content hash/identity.
+    pub captured_unix: i64,
     pub text: Option<String>,
     /// Raw CF_HTML payload (header included), restored as-is.
     pub html: Option<Vec<u8>>,
@@ -355,18 +367,142 @@ impl CapturedClip {
     }
 }
 
+/// Default clipboard retention: 7 days (audit H1 suggested
+/// 24 h / 7 d / forever). 0 = keep forever.
+pub const CLIP_RETENTION_DEFAULT_DAYS: u32 = 7;
+
+/// Only the retention choices Settings offers are valid; any
+/// other stored/hand-edited value falls back to the default
+/// (never silently to "forever").
+pub fn clip_retention_normalized(days: u32) -> u32 {
+    match days {
+        0 | 1 | 7 | 30 => days,
+        _ => CLIP_RETENTION_DEFAULT_DAYS,
+    }
+}
+
 /// Insert a fresh capture at the front, removing any older
 /// entry with identical content, capped like Windows (25).
 /// Returns false for an empty capture (nothing worth keeping).
-pub fn clip_capture_insert(history: &mut Vec<CapturedClip>, clip: CapturedClip) -> bool {
+/// Inserting (re)stamps the capture time, so re-copying or
+/// restoring an item restarts its retention clock.
+pub fn clip_capture_insert_at(
+    history: &mut Vec<CapturedClip>,
+    mut clip: CapturedClip,
+    now_unix: i64,
+) -> bool {
     if clip.is_empty() {
         return false;
     }
+    clip.captured_unix = now_unix;
     let hash = clip.hash();
     history.retain(|c| c.hash() != hash);
     history.insert(0, clip);
     history.truncate(25);
     true
+}
+pub fn clip_capture_insert(history: &mut Vec<CapturedClip>, clip: CapturedClip) -> bool {
+    clip_capture_insert_at(history, clip, now_unix())
+}
+
+/// Prune captured entries older than the retention window.
+/// Returns the removed entries (the worker tombstones them,
+/// hash-only, so a WinRT twin cannot resurrect expired
+/// content). Decisions: pinned entries are exempt (pinning is
+/// an explicit "keep this"); unknown timestamps (0, legacy)
+/// and future timestamps (clock skew) are kept; retention 0
+/// keeps everything. Pure + unit-tested.
+pub fn clip_prune_expired(
+    history: &mut Vec<CapturedClip>,
+    now_unix: i64,
+    retention_days: u32,
+    pins: &[String],
+) -> Vec<CapturedClip> {
+    if retention_days == 0 {
+        return Vec::new();
+    }
+    let cutoff = now_unix.saturating_sub(i64::from(retention_days).saturating_mul(86_400));
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(history.len());
+    for clip in history.drain(..) {
+        let expired = clip.captured_unix > 0 && clip.captured_unix <= cutoff;
+        // Pin may have been made on the WinRT twin, whose pin
+        // hash is one of this entry's identity hashes rather
+        // than its captured-entry hash.
+        let pinned = clip_is_pinned(&clip.to_item(), pins)
+            || clip
+                .identity_hashes()
+                .iter()
+                .any(|h| pins.iter().any(|pin| pin.ends_with(&format!(":{h:x}"))));
+        if expired && !pinned {
+            removed.push(clip);
+        } else {
+            kept.push(clip);
+        }
+    }
+    *history = kept;
+    removed
+}
+
+/// Clipboard opt-out decision (audit H1), pure + tested.
+/// Password managers mark secrets with these formats:
+/// `ExcludeClipboardContentFromMonitorProcessing` and the
+/// legacy "Clipboard Viewer Ignore" opt out by presence;
+/// `CanIncludeInClipboardHistory` opts out only as DWORD 0
+/// (DWORD 1 explicitly allows history). The worker passes
+/// `Some(0)` when that format is present but unreadable, so
+/// a malformed opt-out fails closed. Opt-out content is
+/// never captured, stored, or tombstoned.
+pub fn clip_is_opt_out(
+    exclude_from_monitor: bool,
+    viewer_ignore: bool,
+    can_include_in_history: Option<u32>,
+) -> bool {
+    exclude_from_monitor || viewer_ignore || can_include_in_history == Some(0)
+}
+
+/// Enable-seed decision (audit H3): a clipboard-update event
+/// only captures when the clipboard sequence moved past the
+/// sequence seeded at enable (or last processed). A missing
+/// sequence (0 from Windows) cannot prove "unchanged", so the
+/// event is treated as new and the opt-out check still gates
+/// what gets stored.
+pub fn clip_sequence_is_new(last_seen: Option<u32>, current: Option<u32>) -> bool {
+    match current {
+        None => true,
+        Some(seq) => last_seen != Some(seq),
+    }
+}
+
+/// Suppress WinRT history ids that must not be seeded into
+/// Brim: everything present at enable (previous = empty), or
+/// ids that newly appeared alongside an opt-out copy
+/// (previous = last fetched list). Suppressed ids stay
+/// hidden until the content is genuinely re-copied under a
+/// new id; delete/clear still act on the full WinRT list.
+/// Pure + unit-tested.
+pub fn clip_suppress_new_winrt_ids(
+    suppressed: &mut Vec<String>,
+    previous_ids: &[String],
+    fetched: &[ClipItem],
+) {
+    for item in fetched {
+        if !previous_ids.contains(&item.id) && !suppressed.contains(&item.id) {
+            suppressed.push(item.id.clone());
+        }
+    }
+    // Bounded like tombstones; oldest suppression drops first
+    // (its content is long gone from the 25-item history).
+    if suppressed.len() > 200 {
+        suppressed.drain(..suppressed.len() - 200);
+    }
+}
+pub fn clip_filter_suppressed_winrt(items: &[ClipItem], suppressed: &[String]) -> Vec<ClipItem> {
+    items
+        .iter()
+        .filter(|i| !suppressed.contains(&i.id))
+        .cloned()
+        .collect()
 }
 
 /// Merge the list Brim shows: captured entries first (they
@@ -374,9 +510,10 @@ pub fn clip_capture_insert(history: &mut Vec<CapturedClip>, clip: CapturedClip) 
 /// same copy as a captured one (matched by content hash or
 /// by kind + normalized preview, since a WinRT thumbnail's
 /// bytes differ from our captured PNG of the same image).
-/// When WinRT is allowed this surfaces pre-existing Win+V
-/// items; when denied, captured history alone still fills
-/// the page from the first copy onward.
+/// The worker passes only WinRT items copied since enable
+/// (pre-existing/opt-out ids are suppressed before this);
+/// when WinRT is denied, captured history alone fills the
+/// page from the first copy onward.
 pub fn clip_merge(captured: &[CapturedClip], winrt: &[ClipItem]) -> Vec<ClipItem> {
     let mut out: Vec<ClipItem> = captured.iter().map(|c| c.to_item()).collect();
     let norm = |s: &str| {
@@ -405,18 +542,18 @@ pub fn clip_merge(captured: &[CapturedClip], winrt: &[ClipItem]) -> Vec<ClipItem
 /// deleting in Brim did not stick — the item came back on
 /// refresh because it was still the current Windows
 /// clipboard / still in Win+V, and Brim re-read it).
-/// A tombstone remembers a deleted copy by every identity
-/// it can reappear under: captured-entry hash, text hash,
-/// file-paths hash, image hash, and kind + normalized
-/// preview (WinRT items hash differently from captures).
-/// Refresh/enable re-reads and WinRT merges skip tombstoned
-/// content; a genuine new copy event clears the tombstone,
-/// so copying the same thing again brings it back.
+/// Hash-only (audit H2): a tombstone remembers a deleted
+/// copy ONLY by hashes of every identity it can reappear
+/// under — captured-entry hash, text hash, file-paths hash,
+/// image hash, and a hash of the normalized preview (WinRT
+/// items hash differently from captures). No preview text or
+/// content is retained, in memory or on disk. Refresh and
+/// WinRT merges skip tombstoned content; a genuine new copy
+/// event clears the tombstone, so copying the same thing
+/// again brings it back.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct ClipTombstone {
     pub hashes: Vec<u64>,
-    pub kind: Option<ClipKind>,
-    pub preview_norm: String,
 }
 
 pub fn clip_preview_norm(s: &str) -> String {
@@ -424,6 +561,35 @@ pub fn clip_preview_norm(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Hash of a normalized preview, domain-separated by kind so
+/// a deleted file list cannot block a text copy with the
+/// same preview (or vice versa). Image previews are all the
+/// word "Image" and Other previews are generic labels
+/// ("Link") — neither may match by preview alone.
+fn clip_preview_identity_hash(kind: ClipKind, preview: &str) -> Option<u64> {
+    if matches!(kind, ClipKind::Image | ClipKind::Other) {
+        return None;
+    }
+    let norm = clip_preview_norm(preview);
+    if norm.is_empty() {
+        None
+    } else {
+        Some(art_hash(format!("clip-preview:{kind:?}:{norm}").as_bytes()))
+    }
+}
+
+/// Migration helper for pre-audit tombstone files: convert a
+/// stored legacy preview (+ kind string) to the same
+/// preview identity hash live matching computes.
+pub fn clip_legacy_preview_hash(kind: &str, preview_norm: &str) -> Option<u64> {
+    let kind = match kind {
+        "text" => ClipKind::Text,
+        "files" => ClipKind::Files,
+        _ => return None,
+    };
+    clip_preview_identity_hash(kind, preview_norm)
 }
 
 impl CapturedClip {
@@ -441,6 +607,12 @@ impl CapturedClip {
         if let Some(i) = &self.image_png {
             out.push(art_hash(i));
         }
+        // Hash of the normalized preview: lets a WinRT item
+        // (different content hash, same preview) match a
+        // tombstone without the preview itself being kept.
+        if let Some(h) = clip_preview_identity_hash(self.kind(), &self.preview()) {
+            out.push(h);
+        }
         out.retain(|h| *h != 0);
         out.sort_unstable();
         out.dedup();
@@ -449,41 +621,40 @@ impl CapturedClip {
     pub fn tombstone(&self) -> ClipTombstone {
         ClipTombstone {
             hashes: self.identity_hashes(),
-            kind: Some(self.kind()),
-            preview_norm: clip_preview_norm(&self.preview()),
         }
     }
 }
 
+/// Every hash a WinRT item could be identified by: its
+/// content hash plus the normalized-preview hash (see above).
+pub fn clip_item_identity_hashes(item: &ClipItem) -> Vec<u64> {
+    let mut out = Vec::new();
+    if item.hash != 0 {
+        out.push(item.hash);
+    }
+    if let Some(h) = clip_preview_identity_hash(item.kind, &item.preview) {
+        out.push(h);
+    }
+    out.retain(|h| *h != 0);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 pub fn clip_item_tombstone(item: &ClipItem) -> ClipTombstone {
     ClipTombstone {
-        hashes: if item.hash != 0 {
-            vec![item.hash]
-        } else {
-            Vec::new()
-        },
-        kind: Some(item.kind),
-        preview_norm: clip_preview_norm(&item.preview),
+        hashes: clip_item_identity_hashes(item),
     }
 }
 
 impl ClipTombstone {
-    fn preview_matches(&self, kind: ClipKind, preview: &str) -> bool {
-        // Image previews are all the word "Image" — never
-        // match on that alone.
-        kind != ClipKind::Image
-            && self.kind == Some(kind)
-            && !self.preview_norm.is_empty()
-            && self.preview_norm == clip_preview_norm(preview)
-    }
     pub fn matches_captured(&self, clip: &CapturedClip) -> bool {
         let ids = clip.identity_hashes();
         self.hashes.iter().any(|h| ids.contains(h))
-            || self.preview_matches(clip.kind(), &clip.preview())
     }
     pub fn matches_item(&self, item: &ClipItem) -> bool {
-        (item.hash != 0 && self.hashes.contains(&item.hash))
-            || self.preview_matches(item.kind, &item.preview)
+        let ids = clip_item_identity_hashes(item);
+        self.hashes.iter().any(|h| ids.contains(h))
     }
     fn merge_from(&mut self, other: ClipTombstone) {
         for h in other.hashes {
@@ -491,29 +662,18 @@ impl ClipTombstone {
                 self.hashes.push(h);
             }
         }
-        if self.preview_norm.is_empty() {
-            self.preview_norm = other.preview_norm;
-        }
-        if self.kind.is_none() {
-            self.kind = other.kind;
-        }
     }
 }
 
 /// Add (or enrich) a tombstone, newest first, capped.
 pub fn clip_tombstone_add(list: &mut Vec<ClipTombstone>, tomb: ClipTombstone) {
-    if tomb.hashes.is_empty() && tomb.preview_norm.is_empty() {
+    if tomb.hashes.is_empty() {
         return;
     }
     // Enrich an existing tombstone for the same content
     // instead of stacking duplicates.
     for existing in list.iter_mut() {
-        let overlap = existing.hashes.iter().any(|h| tomb.hashes.contains(h))
-            || (!existing.preview_norm.is_empty()
-                && existing.preview_norm == tomb.preview_norm
-                && existing.kind == tomb.kind
-                && tomb.kind != Some(ClipKind::Image));
-        if overlap {
+        if existing.hashes.iter().any(|h| tomb.hashes.contains(h)) {
             existing.merge_from(tomb);
             return;
         }
@@ -1487,6 +1647,161 @@ mod tombstone_and_tool_tests {
         let merged = clip_merge_filtered(&[a, b], &[], &tombs);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].preview, "aaa");
+    }
+    #[test]
+    fn tombstone_is_hash_only_and_matches_winrt_preview() {
+        // No preview/content is retained: the tombstone is
+        // only hashes, yet a WinRT twin (different content
+        // hash, same normalized preview) still matches.
+        let clip = text_clip("my secret password");
+        let tomb = clip.tombstone();
+        assert!(!tomb.hashes.is_empty());
+        assert!(tomb.hashes.iter().all(|h| *h != 0));
+        let winrt = ClipItem {
+            id: "w1".into(),
+            kind: ClipKind::Text,
+            preview: "My   secret password".into(),
+            hash: 777,
+            image_png: None,
+        };
+        assert!(tomb.matches_item(&winrt));
+        assert!(tomb.matches_captured(&clip));
+        // A hashless tombstone is never added.
+        let mut tombs = Vec::new();
+        clip_tombstone_add(&mut tombs, ClipTombstone::default());
+        assert!(tombs.is_empty());
+        // Preview identity is kind-separated: deleting a
+        // text copy does not block a file list whose preview
+        // happens to read the same, and generic Other labels
+        // never match by preview.
+        let text_tomb = text_clip("a.txt").tombstone();
+        let files_item = ClipItem {
+            id: "w2".into(),
+            kind: ClipKind::Files,
+            preview: "a.txt".into(),
+            hash: 888,
+            image_png: None,
+        };
+        assert!(!text_tomb.matches_item(&files_item));
+        let other = ClipItem {
+            id: "w3".into(),
+            kind: ClipKind::Other,
+            preview: "Link".into(),
+            hash: 0,
+            image_png: None,
+        };
+        assert!(clip_item_tombstone(&other).hashes.is_empty());
+    }
+    #[test]
+    fn opt_out_formats_decision() {
+        // Presence formats opt out regardless of the rest.
+        assert!(clip_is_opt_out(true, false, None));
+        assert!(clip_is_opt_out(false, true, None));
+        assert!(clip_is_opt_out(true, true, Some(1)));
+        // CanIncludeInClipboardHistory: DWORD 0 opts out,
+        // DWORD 1 (or absent) allows capture.
+        assert!(clip_is_opt_out(false, false, Some(0)));
+        assert!(!clip_is_opt_out(false, false, Some(1)));
+        assert!(!clip_is_opt_out(false, false, None));
+    }
+    #[test]
+    fn enable_seed_sequence_decision() {
+        // Same sequence as seeded at enable: pre-existing
+        // content, never captured. Moved sequence: new copy.
+        assert!(!clip_sequence_is_new(Some(42), Some(42)));
+        assert!(clip_sequence_is_new(Some(42), Some(43)));
+        assert!(clip_sequence_is_new(None, Some(43)));
+        // Unknown sequence cannot prove "unchanged".
+        assert!(clip_sequence_is_new(Some(42), None));
+    }
+    #[test]
+    fn winrt_baseline_and_opt_out_suppression() {
+        let item = |id: &str| ClipItem {
+            id: id.into(),
+            kind: ClipKind::Text,
+            preview: id.into(),
+            hash: 1,
+            image_png: None,
+        };
+        // Enable baseline: everything already in Win+V is
+        // suppressed; only later ids show.
+        let mut suppressed = Vec::new();
+        clip_suppress_new_winrt_ids(&mut suppressed, &[], &[item("old1"), item("old2")]);
+        let fetched = vec![item("old1"), item("old2"), item("new1")];
+        let visible = clip_filter_suppressed_winrt(&fetched, &suppressed);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "new1");
+        // Opt-out copy: ids newly appearing next to it are
+        // suppressed, previously known ids are untouched.
+        let previous = vec!["new1".to_string()];
+        let fetched = vec![item("new1"), item("secret")];
+        clip_suppress_new_winrt_ids(&mut suppressed, &previous, &fetched);
+        let visible = clip_filter_suppressed_winrt(&fetched, &suppressed);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "new1");
+    }
+    #[test]
+    fn retention_prune_expires_unpinned_only() {
+        let now = 1_800_000_000i64;
+        let day = 86_400i64;
+        let mk = |t: &str, age_days: i64| CapturedClip {
+            captured_unix: now - age_days * day,
+            text: Some(t.into()),
+            ..Default::default()
+        };
+        let pinned = mk("pinned old", 30);
+        let pins = vec![clip_pin_key(&pinned.to_item())];
+        let mut h = vec![
+            mk("fresh", 1),
+            mk("expired", 8),
+            pinned,
+            CapturedClip {
+                captured_unix: 0, // legacy unknown: kept
+                text: Some("legacy".into()),
+                ..Default::default()
+            },
+            CapturedClip {
+                captured_unix: now + day, // clock skew: kept
+                text: Some("future".into()),
+                ..Default::default()
+            },
+        ];
+        let removed = clip_prune_expired(&mut h, now, 7, &pins);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].text.as_deref(), Some("expired"));
+        let kept: Vec<&str> = h.iter().filter_map(|c| c.text.as_deref()).collect();
+        assert_eq!(kept, vec!["fresh", "pinned old", "legacy", "future"]);
+        // A pin made on the WinRT twin (text hash, not the
+        // captured-entry hash) also exempts the entry.
+        let twin = mk("twin pinned", 30);
+        let twin_pins = vec![format!("winrt-id:{:x}", art_hash(b"twin pinned"))];
+        let mut h = vec![twin];
+        assert!(clip_prune_expired(&mut h, now, 7, &twin_pins).is_empty());
+        assert_eq!(h.len(), 1);
+        // Exactly at the boundary counts as expired; forever
+        // (0) prunes nothing.
+        let mut h = vec![mk("boundary", 7)];
+        assert_eq!(clip_prune_expired(&mut h, now, 7, &[]).len(), 1);
+        let mut h = vec![mk("ancient", 3650)];
+        assert!(clip_prune_expired(&mut h, now, 0, &[]).is_empty());
+        assert_eq!(h.len(), 1);
+        // Retention choices normalize to the offered set.
+        assert_eq!(clip_retention_normalized(1), 1);
+        assert_eq!(clip_retention_normalized(30), 30);
+        assert_eq!(clip_retention_normalized(0), 0);
+        assert_eq!(clip_retention_normalized(14), CLIP_RETENTION_DEFAULT_DAYS);
+    }
+    #[test]
+    fn capture_insert_stamps_and_restamps_time() {
+        let mut h = Vec::new();
+        let clip = text_clip("hello");
+        assert!(clip_capture_insert_at(&mut h, clip.clone(), 1000));
+        assert_eq!(h[0].captured_unix, 1000);
+        // Re-copy/restore restarts the retention clock and
+        // does not duplicate; timestamp is not identity.
+        assert!(clip_capture_insert_at(&mut h, clip, 2000));
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].captured_unix, 2000);
     }
 }
 

@@ -6,7 +6,7 @@ use crate::theme;
 use crate::win;
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 mod animation;
@@ -51,7 +51,7 @@ pub struct NotchApp {
     notifs_primed: bool,
     devices: Vec<DeviceItem>,
     devices_rx: Receiver<Vec<DeviceItem>>,
-    devices_cmd: Sender<DeviceCmd>,
+    devices_cmd: SyncSender<DeviceCmd>,
     devices_fast: bool,
     dismissed_notif_ids: HashSet<u32>,
     /// Notchi fade delay: new content starts appearing 30ms
@@ -116,6 +116,11 @@ pub struct NotchApp {
     /// (volume, battery); sentinel (true, true) = defaults,
     /// so the first frame applies the saved config.
     sys_gates: (bool, bool),
+    /// Last (music, notifications, devices) page gates sent
+    /// to the workers; a disabled page's worker parks and
+    /// does no polling (audit). Initialized from the saved
+    /// config, which is applied before the workers spawn.
+    worker_gates: (bool, bool, bool),
     /// Display-change generation last re-centered for
     /// (audit W-1/W-2; Windows only, inert elsewhere).
     display_gen_handled: u64,
@@ -139,16 +144,24 @@ pub struct NotchApp {
 /// every 250ms unconditionally, which would defeat idle
 /// entirely; collapsed music state refreshes on the 1s tick
 /// and beats cadence instead.
+/// `capacity` bounds the queue toward the UI: 1 for snapshot
+/// channels (latest-wins; a dropped snapshot is re-sent by
+/// the worker's next poll/frame, so no log spam), larger for
+/// event channels, where a drop is logged. The signature is
+/// only remembered for messages actually forwarded, so a
+/// dropped snapshot still wakes the UI when it is re-sent.
 fn wake_on<T, S>(
+    name: &'static str,
     rx: Receiver<T>,
     ctx: egui::Context,
+    capacity: usize,
     signature: impl Fn(&T) -> Option<S> + Send + 'static,
 ) -> Receiver<T>
 where
     T: Send + 'static,
     S: PartialEq + Send + 'static,
 {
-    let (tx, out_rx) = channel();
+    let (tx, out_rx) = sync_channel(capacity);
     std::thread::spawn(move || {
         let mut last: Option<S> = None;
         while let Ok(msg) = rx.recv() {
@@ -157,50 +170,118 @@ where
                 None => true,
                 Some(s) => last.as_ref() != Some(s),
             };
-            if sig.is_some() {
-                last = sig;
-            }
-            if tx.send(msg).is_err() {
-                return;
+            match tx.try_send(msg) {
+                Ok(()) => {
+                    if sig.is_some() {
+                        last = sig;
+                    }
+                }
+                Err(TrySendError::Full(_)) => {
+                    if capacity > 1 {
+                        crate::log::warn(&format!("{name} event channel full; dropping event"));
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    crate::log::warn(&format!("{name} forwarder exiting: UI channel closed"));
+                    return;
+                }
             }
             if wake {
                 ctx.request_repaint();
             }
         }
+        crate::log::warn(&format!("{name} forwarder exiting: worker channel closed"));
     });
     out_rx
+}
+
+/// Bounded command channel toward a worker (audit). Page UI
+/// code holds a plain `Sender`, so commands pass through this
+/// forwarder into a `sync_channel(32)`: it drains the
+/// producer side immediately and drops (loudly, never
+/// silently) only when 32 commands are already queued for a
+/// busy/dead worker, so the queue cannot grow without bound.
+fn forward_cmds<T: Send + 'static>(name: &'static str, tx: SyncSender<T>) -> Sender<T> {
+    let (cmd_tx, cmd_rx) = channel();
+    std::thread::spawn(move || {
+        while let Ok(cmd) = cmd_rx.recv() {
+            match tx.try_send(cmd) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    crate::log::warn(&format!("{name} command channel full; dropping command"));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    crate::log::error(&format!("{name} worker unavailable; dropping command"));
+                    return;
+                }
+            }
+        }
+        crate::log::warn(&format!(
+            "{name} command forwarder exiting: producer channel closed"
+        ));
+    });
+    cmd_tx
 }
 
 impl NotchApp {
     pub fn new(ctx: egui::Context) -> Self {
         let mut cfg = Config::load();
         cfg.start_with_windows = win::start_with_windows_enabled();
+        // Disabled page = worker does no work (audit): apply
+        // the saved gates BEFORE spawning, so a disabled
+        // notifications page never requests access and a
+        // disabled music/devices page never polls.
+        let worker_gates = (cfg.show_music, cfg.show_notifications, cfg.show_devices);
+        #[cfg(windows)]
+        {
+            win::set_media_enabled(worker_gates.0);
+            win::set_notifications_enabled(worker_gates.1);
+            win::set_devices_enabled(worker_gates.2);
+        }
+        // Snapshot channels are bounded(1) latest-wins and
+        // command channels bounded(32) (see wake_on /
+        // forward_cmds). The non-Windows stubs in win/mod.rs
+        // still take a plain Sender, hence the cfg split.
+        #[cfg(windows)]
+        let (media_tx, media_rx) = sync_channel(1);
+        #[cfg(not(windows))]
         let (media_tx, media_rx) = channel();
-        let (media_cmd, media_cmd_rx) = channel();
+        let (media_cmd_tx, media_cmd_rx) = sync_channel(32);
+        let media_cmd = forward_cmds("media", media_cmd_tx);
         win::spawn_media(media_tx, media_cmd_rx);
+        #[cfg(windows)]
+        let (notif_tx, notif_rx) = sync_channel(1);
+        #[cfg(not(windows))]
         let (notif_tx, notif_rx) = channel();
-        let (notif_cmd, notif_cmd_rx) = channel();
+        let (notif_cmd_tx, notif_cmd_rx) = sync_channel(32);
+        let notif_cmd = forward_cmds("notifications", notif_cmd_tx);
         win::spawn_notifications(notif_tx, notif_cmd_rx);
-        let notif_rx = wake_on(notif_rx, ctx.clone(), |n: &NotifState| {
-            // Signature over everything the UI shows; the
-            // fallback poll re-sends identical state ~1.2s.
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            n.access_allowed.hash(&mut h);
-            n.access_checked.hash(&mut h);
-            n.diagnostic.hash(&mut h);
-            for i in &n.items {
-                i.id.hash(&mut h);
-                i.app.hash(&mut h);
-                i.title.hash(&mut h);
-                i.body.hash(&mut h);
-            }
-            Some(h.finish())
-        });
+        let notif_rx = wake_on(
+            "notifications",
+            notif_rx,
+            ctx.clone(),
+            1,
+            |n: &NotifState| {
+                // Signature over everything the UI shows; the
+                // fallback poll re-sends identical state ~1.2s.
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                n.access_allowed.hash(&mut h);
+                n.access_checked.hash(&mut h);
+                n.diagnostic.hash(&mut h);
+                for i in &n.items {
+                    i.id.hash(&mut h);
+                    i.app.hash(&mut h);
+                    i.title.hash(&mut h);
+                    i.body.hash(&mut h);
+                }
+                Some(h.finish())
+            },
+        );
         let (clip_tx, clip_rx) = channel();
         let (clip_cmd, clip_cmd_rx) = channel();
         win::spawn_clipboard(clip_tx, clip_cmd_rx);
-        let clip_rx = wake_on(clip_rx, ctx.clone(), |c: &ClipState| {
+        let clip_rx = wake_on("clipboard", clip_rx, ctx.clone(), 4, |c: &ClipState| {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             c.loaded.hash(&mut h);
@@ -212,26 +293,39 @@ impl NotchApp {
             }
             Some(h.finish())
         });
-        let (cam_tx, cam_rx) = channel();
-        let (cam_cmd, cam_cmd_rx) = channel();
+        let (cam_tx, cam_rx) = sync_channel(1);
+        let (cam_cmd_tx, cam_cmd_rx) = sync_channel(32);
+        let cam_cmd = forward_cmds("camera", cam_cmd_tx);
         win::spawn_camera(cam_tx, cam_cmd_rx);
-        let cam_rx = wake_on(cam_rx, ctx.clone(), |_| None::<()>);
+        let cam_rx = wake_on("camera", cam_rx, ctx.clone(), 1, |_| None::<()>);
+        #[cfg(windows)]
+        let (devices_tx, devices_rx) = sync_channel(1);
+        #[cfg(not(windows))]
         let (devices_tx, devices_rx) = channel();
-        let (devices_cmd, devices_cmd_rx) = channel();
+        let (devices_cmd, devices_cmd_rx) = sync_channel(32);
         win::spawn_devices(devices_tx, devices_cmd_rx);
-        let devices_rx = wake_on(devices_rx, ctx.clone(), |d: &Vec<DeviceItem>| {
-            Some(
-                d.iter()
-                    .map(|i| (i.name.clone(), i.kind.clone(), i.battery))
-                    .collect::<Vec<_>>(),
-            )
-        });
+        let devices_rx = wake_on(
+            "devices",
+            devices_rx,
+            ctx.clone(),
+            1,
+            |d: &Vec<DeviceItem>| {
+                Some(
+                    d.iter()
+                        .map(|i| (i.name.clone(), i.kind.clone(), i.battery))
+                        .collect::<Vec<_>>(),
+                )
+            },
+        );
         let (sys_tx, sys_rx) = channel();
         win::spawn_system(sys_tx);
-        let sys_rx = wake_on(sys_rx, ctx.clone(), |_| None::<()>);
+        let sys_rx = wake_on("system", sys_rx, ctx.clone(), 64, |_| None::<()>);
+        #[cfg(windows)]
+        let (tray_tx, tray_rx) = sync_channel(32);
+        #[cfg(not(windows))]
         let (tray_tx, tray_rx) = channel();
         win::spawn_tray(tray_tx);
-        let tray_rx = wake_on(tray_rx, ctx, |_| None::<()>);
+        let tray_rx = wake_on("tray", tray_rx, ctx, 32, |_| None::<()>);
         let water = WaterState::new(&cfg);
         let timer = TimerState::new(&cfg);
         Self {
@@ -310,6 +404,7 @@ impl NotchApp {
             last_activity: Instant::now(),
             hwnd_raw: 0,
             sys_gates: (true, true),
+            worker_gates,
             display_gen_handled: 0,
             last_display_check: Instant::now(),
             display_sig: (
@@ -409,6 +504,20 @@ impl NotchApp {
             return;
         }
         self.peek = Some((peek, Instant::now() + Duration::from_secs_f32(secs)));
+    }
+
+    /// Bounded(32) devices command channel: drop loudly,
+    /// never silently, if the worker is 32 commands behind.
+    fn send_device_cmd(&self, cmd: DeviceCmd) {
+        match self.devices_cmd.try_send(cmd) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                crate::log::warn("devices command channel full; dropping command");
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                crate::log::error("devices worker unavailable; dropping command");
+            }
+        }
     }
 
     fn drain_channels(&mut self, ctx: &egui::Context) {
@@ -939,6 +1048,42 @@ impl eframe::App for NotchApp {
             #[cfg(windows)]
             win::set_system_gates(gates.0, gates.1);
         }
+        // Disabled page = its worker parks (no polling, no
+        // notification access request). Stale state is
+        // cleared on disable so re-enabling shows only fresh
+        // worker data; notifications re-prime silently so
+        // items that arrived while disabled never peek.
+        let worker_gates = (
+            self.cfg.show_music,
+            self.cfg.show_notifications,
+            self.cfg.show_devices,
+        );
+        if worker_gates != self.worker_gates {
+            let prev = self.worker_gates;
+            self.worker_gates = worker_gates;
+            #[cfg(windows)]
+            {
+                win::set_media_enabled(worker_gates.0);
+                win::set_notifications_enabled(worker_gates.1);
+                win::set_devices_enabled(worker_gates.2);
+            }
+            if prev.0 && !worker_gates.0 {
+                self.media = MediaState::default();
+            }
+            if prev.1 && !worker_gates.1 {
+                self.notifs = NotifState::default();
+                self.notifs_primed = false;
+                self.known_notif_ids.clear();
+            }
+            if prev.2 && !worker_gates.2 {
+                self.devices.clear();
+            }
+            if !prev.2 && worker_gates.2 {
+                // Wake the devices worker's long background
+                // wait so the first fetch is immediate.
+                self.send_device_cmd(DeviceCmd::Refresh);
+            }
+        }
         if !self.cfg.show_music && (self.thumb_tex.is_some() || self.thumb_revision != 0) {
             self.thumb_tex = None;
             self.thumb_revision = 0;
@@ -1242,9 +1387,9 @@ impl eframe::App for NotchApp {
         let want_fast = self.expanded && self.page == Page::Devices && self.cfg.show_devices;
         if want_fast != self.devices_fast {
             self.devices_fast = want_fast;
-            let _ = self.devices_cmd.send(DeviceCmd::SetFast(want_fast));
+            self.send_device_cmd(DeviceCmd::SetFast(want_fast));
             if want_fast {
-                let _ = self.devices_cmd.send(DeviceCmd::Refresh);
+                self.send_device_cmd(DeviceCmd::Refresh);
             }
         }
 
@@ -2179,7 +2324,7 @@ impl NotchApp {
                 if resp.clicked() && !selected {
                     self.page = *page;
                     if *page == Page::Devices {
-                        let _ = self.devices_cmd.send(DeviceCmd::Refresh);
+                        self.send_device_cmd(DeviceCmd::Refresh);
                     }
                     if *page == Page::Clipboard {
                         let _ = self.clip_cmd.send(ClipCmd::Refresh);

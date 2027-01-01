@@ -5,23 +5,34 @@
 //!    on EVERY copy anywhere in Windows. We read the offered
 //!    formats directly (CF_UNICODETEXT, CF_HDROP files, PNG /
 //!    CF_DIB image, HTML Format, Rich Text Format) and keep a
-//!    persisted history (clipboard-history.json). Picking an
-//!    item sets the real Windows clipboard with those formats,
-//!    so Windows records it in Win+V too — copies sync both
-//!    ways in practice.
+//!    persisted history (clipboard-history.json), pruned by
+//!    the retention setting (default 7 days, pinned exempt).
+//!    Picking an item sets the real Windows clipboard with
+//!    those formats, so Windows records it in Win+V too —
+//!    copies sync both ways in practice.
 //! 2. WinRT history (when Windows allows it): the same store
-//!    Win+V shows, so pre-existing items appear and delete /
-//!    clear act on Windows' list. On the user's PC this API
-//!    returns AccessDenied for unpackaged apps (31 Dec 2026
-//!    test: Win+V on and working, Brim read nothing) — that
-//!    is exactly why source 1 exists. When denied we say so
-//!    honestly: older Win+V items can't be imported, but
-//!    everything copied from now on is recorded.
+//!    Win+V shows, so delete / clear act on Windows' list. On
+//!    the user's PC this API returns AccessDenied for
+//!    unpackaged apps (31 Dec 2026 test: Win+V on and working,
+//!    Brim read nothing) — that is exactly why source 1
+//!    exists. When denied we say so honestly: older Win+V
+//!    items can't be imported, but copies from now on are
+//!    recorded.
+//!
+//! Privacy (audit H1-H3): copies marked with the standard
+//! opt-out formats (ExcludeClipboardContentFromMonitor-
+//! Processing, CanIncludeInClipboardHistory DWORD 0,
+//! "Clipboard Viewer Ignore") are never captured, stored, or
+//! tombstoned. Enabling seeds the clipboard sequence and
+//! baselines pre-existing WinRT ids without capturing
+//! anything, and refresh never captures the current
+//! clipboard — content copied while disabled (or before
+//! Brim ran) is not seeded on enable/refresh. Deleted and
+//! expired content is tombstoned hash-only, no previews.
 //!
 //! The pin stays Brim-local (config::ClipboardPins).
 //! Disabled page = no background work: listener unregistered,
-//! no capture while disabled (copies made while disabled are
-//! only seen if WinRT history is allowed).
+//! no capture while disabled.
 #![allow(unused_imports)]
 #[cfg(windows)]
 use super::common::*;
@@ -67,15 +78,35 @@ pub fn spawn_clipboard(tx: Sender<ClipState>, rx: Receiver<ClipCmd>) {
         let mut enabled = false;
         let mut tokens: Vec<i64> = Vec::new();
         let mut live: HashMap<String, ClipboardHistoryItem> = HashMap::new();
-        let mut captured: Vec<CapturedClip> = Vec::new();
+        // Load + migrate + prune once at startup even if the
+        // page is disabled: legacy tombstone previews are
+        // dropped and expired history is removed without
+        // waiting for enable. This is file maintenance only —
+        // no listener, no capture while disabled.
+        let mut captured: Vec<CapturedClip> = crate::config::ClipboardHistory::load();
         // Deleted-content tombstones (1 Jan 2027): delete must
         // stick even when the item is still the current
         // clipboard / still in Win+V and gets re-read.
-        let mut tombstones: Vec<ClipTombstone> = Vec::new();
+        let mut tombstones: Vec<ClipTombstone> = crate::config::ClipboardDeleted::load();
+        prune_expired_captured(&mut captured, &mut tombstones);
+        if !captured.is_empty() {
+            // Persist legacy timestamp stamps from load.
+            crate::config::ClipboardHistory::save(&captured);
+        }
         let mut winrt_items: Vec<ClipItem> = Vec::new();
         let mut winrt_diag: String;
         let mut history_enabled: bool;
         let mut listener: HWND = HWND::default();
+        // Audit H3 seeding state: sequence seeded at enable,
+        // WinRT ids suppressed as pre-existing/opt-out, and
+        // pending suppression bookkeeping for the next
+        // successful WinRT fetch.
+        let mut last_seen_sequence: Option<u32> = None;
+        let mut suppressed_winrt_ids: Vec<String> = Vec::new();
+        let mut baseline_pending = false;
+        let mut opt_out_previous_ids: Option<Vec<String>> = None;
+        let mut capture_retries: u8 = 0;
+        let mut last_prune = std::time::Instant::now();
         // Last published signature: identical snapshots are
         // never re-sent (a HistoryChanged burst must not flood
         // the UI channel with multi-MB image clones).
@@ -105,7 +136,9 @@ pub fn spawn_clipboard(tx: Sender<ClipState>, rx: Receiver<ClipCmd>) {
         // Publish merged state; returns false if UI is gone.
         macro_rules! publish {
             () => {{
-                let items = clip_merge_filtered(&captured, &winrt_items, &tombstones);
+                let visible_winrt =
+                    clip_filter_suppressed_winrt(&winrt_items, &suppressed_winrt_ids);
+                let items = clip_merge_filtered(&captured, &visible_winrt, &tombstones);
                 let diagnostic = if !winrt_diag.is_empty() {
                     winrt_diag.clone()
                 } else if items.is_empty() {
@@ -149,18 +182,24 @@ pub fn spawn_clipboard(tx: Sender<ClipState>, rx: Receiver<ClipCmd>) {
                         captured = crate::config::ClipboardHistory::load();
                         tombstones = crate::config::ClipboardDeleted::load();
                         listener = unsafe { create_listener() };
-                        // Capture whatever is on the clipboard
-                        // right now, so the page is never empty
-                        // when something was just copied.
-                        if let Some(clip) = unsafe { capture_current(listener) } {
-                            // Refresh re-read: deleted content
-                            // still on the clipboard stays deleted.
-                            if !clip_is_tombstoned_captured(&tombstones, &clip)
-                                && clip_capture_insert(&mut captured, clip)
-                            {
-                                crate::config::ClipboardHistory::save(&captured);
-                            }
-                        }
+                        // Audit H3: seed, never capture, whatever
+                        // is on the clipboard right now — it may
+                        // have been copied while disabled (or be
+                        // an opt-out secret). Only sequence
+                        // changes after this point are captures,
+                        // and pre-existing WinRT ids are
+                        // baselined out of the first fetch.
+                        CLIP_UPDATE.store(false, Ordering::Relaxed);
+                        last_seen_sequence = unsafe { clipboard_sequence() };
+                        baseline_pending = true;
+                        opt_out_previous_ids = None;
+                        suppressed_winrt_ids.clear();
+                        capture_retries = 0;
+                        prune_expired_captured(&mut captured, &mut tombstones);
+                        // Persist legacy timestamp stamps /
+                        // pruning from load.
+                        crate::config::ClipboardHistory::save(&captured);
+                        last_prune = std::time::Instant::now();
                         changed.store(true, Ordering::Relaxed);
                     }
                     Ok(_) => {}
@@ -184,17 +223,24 @@ pub fn spawn_clipboard(tx: Sender<ClipState>, rx: Receiver<ClipCmd>) {
                         listener = HWND::default();
                     }
                     live.clear();
+                    // Drop seeding state; re-enable re-seeds and
+                    // re-baselines, so copies made while
+                    // disabled are not picked up then either.
+                    CLIP_UPDATE.store(false, Ordering::Relaxed);
+                    last_seen_sequence = None;
+                    baseline_pending = false;
+                    opt_out_previous_ids = None;
+                    suppressed_winrt_ids.clear();
+                    capture_retries = 0;
                     continue;
                 }
                 Ok(ClipCmd::SetEnabled(true)) => {}
                 Ok(ClipCmd::Refresh) => {
-                    if let Some(clip) = unsafe { capture_current(listener) } {
-                        if !clip_is_tombstoned_captured(&tombstones, &clip)
-                            && clip_capture_insert(&mut captured, clip)
-                        {
-                            crate::config::ClipboardHistory::save(&captured);
-                        }
-                    }
+                    // Refresh never captures the current
+                    // clipboard (audit H3); genuine copies are
+                    // captured by the listener event below.
+                    prune_expired_captured(&mut captured, &mut tombstones);
+                    last_prune = std::time::Instant::now();
                     changed.store(true, Ordering::Relaxed);
                 }
                 Ok(ClipCmd::Use(id)) => {
@@ -296,8 +342,10 @@ pub fn spawn_clipboard(tx: Sender<ClipState>, rx: Receiver<ClipCmd>) {
                         }
                     }
                     // Current clipboard still holding deleted
-                    // content? Clear it.
-                    if let Some(current) = unsafe { capture_current(listener) } {
+                    // content? Clear it. An opt-out current
+                    // clipboard is never read or touched.
+                    if let CaptureOutcome::Captured(current) = unsafe { capture_current(listener) }
+                    {
                         let deleted_hashes: Vec<u64> = deleted.iter().map(|d| d.hash()).collect();
                         if clip_should_clear_current(&tombstones, &current, &deleted_hashes) {
                             unsafe { clear_current_clipboard(listener) };
@@ -329,7 +377,8 @@ pub fn spawn_clipboard(tx: Sender<ClipState>, rx: Receiver<ClipCmd>) {
                             "clipboard ClearHistory failed (tombstones keep Brim clear): {e}"
                         ));
                     }
-                    if let Some(current) = unsafe { capture_current(listener) } {
+                    if let CaptureOutcome::Captured(current) = unsafe { capture_current(listener) }
+                    {
                         if clip_should_clear_current(&tombstones, &current, &[]) {
                             unsafe { clear_current_clipboard(listener) };
                         }
@@ -341,25 +390,101 @@ pub fn spawn_clipboard(tx: Sender<ClipState>, rx: Receiver<ClipCmd>) {
             }
             pump_messages();
 
-            // A copy happened somewhere in Windows: capture it.
+            // A copy happened somewhere in Windows: capture it,
+            // unless it is the seeded pre-existing content or
+            // an opt-out (password-manager) copy.
             if CLIP_UPDATE.swap(false, Ordering::Relaxed) {
-                if let Some(clip) = unsafe { capture_current(listener) } {
-                    // Genuine new copy event: re-copying deleted
-                    // content brings it back (clears tombstone).
-                    // Our own restore also lands here, already
-                    // un-tombstoned in the Use handler.
-                    if clip_tombstone_clear_for(&mut tombstones, &clip) {
-                        crate::config::ClipboardDeleted::save(&tombstones);
+                let sequence = unsafe { clipboard_sequence() };
+                if clip_sequence_is_new(last_seen_sequence, sequence) {
+                    match unsafe { capture_current(listener) } {
+                        CaptureOutcome::Captured(clip) => {
+                            capture_retries = 0;
+                            last_seen_sequence = sequence.or(last_seen_sequence);
+                            // Genuine new copy event: re-copying
+                            // deleted/expired content brings it
+                            // back (clears tombstone). Our own
+                            // restore also lands here, already
+                            // un-tombstoned in the Use handler.
+                            if clip_tombstone_clear_for(&mut tombstones, &clip) {
+                                crate::config::ClipboardDeleted::save(&tombstones);
+                            }
+                            if clip_capture_insert(&mut captured, clip) {
+                                crate::config::ClipboardHistory::save(&captured);
+                            }
+                            prune_expired_captured(&mut captured, &mut tombstones);
+                            last_prune = std::time::Instant::now();
+                            changed.store(true, Ordering::Relaxed);
+                        }
+                        CaptureOutcome::OptOut => {
+                            capture_retries = 0;
+                            last_seen_sequence = sequence.or(last_seen_sequence);
+                            // Never stored/tombstoned, and any
+                            // WinRT item that newly appears for
+                            // this copy is suppressed from the
+                            // merge (Windows normally keeps
+                            // CanInclude=0 out of history, but
+                            // monitor-opt-out alone may not).
+                            if opt_out_previous_ids.is_none() {
+                                opt_out_previous_ids =
+                                    Some(winrt_items.iter().map(|i| i.id.clone()).collect());
+                            }
+                            changed.store(true, Ordering::Relaxed);
+                        }
+                        CaptureOutcome::Empty => {
+                            capture_retries = 0;
+                            last_seen_sequence = sequence.or(last_seen_sequence);
+                            changed.store(true, Ordering::Relaxed);
+                        }
+                        CaptureOutcome::Unavailable => {
+                            // Copying app still holds the
+                            // clipboard: retry briefly instead
+                            // of losing the copy (refresh no
+                            // longer re-captures current content).
+                            if capture_retries < 10 {
+                                capture_retries += 1;
+                                CLIP_UPDATE.store(true, Ordering::Relaxed);
+                            } else {
+                                capture_retries = 0;
+                                last_seen_sequence = sequence.or(last_seen_sequence);
+                                changed.store(true, Ordering::Relaxed);
+                            }
+                        }
                     }
-                    if clip_capture_insert(&mut captured, clip) {
-                        crate::config::ClipboardHistory::save(&captured);
-                    }
+                } else {
+                    // Seeded/already-processed sequence: not a
+                    // new copy, capture nothing.
+                    changed.store(true, Ordering::Relaxed);
                 }
-                changed.store(true, Ordering::Relaxed);
+            }
+
+            // Retention also expires while Brim stays open and
+            // picks up a Settings change within a minute.
+            if last_prune.elapsed() >= Duration::from_secs(60) {
+                last_prune = std::time::Instant::now();
+                if prune_expired_captured(&mut captured, &mut tombstones) {
+                    changed.store(true, Ordering::Relaxed);
+                }
             }
 
             if changed.swap(false, Ordering::Relaxed) {
                 let fetched = fetch_history();
+                if fetched.ok {
+                    if baseline_pending {
+                        // First successful fetch after enable:
+                        // everything already in Win+V predates
+                        // enable (or was copied while disabled)
+                        // and is not seeded into Brim.
+                        clip_suppress_new_winrt_ids(&mut suppressed_winrt_ids, &[], &fetched.items);
+                        baseline_pending = false;
+                    }
+                    if let Some(previous_ids) = opt_out_previous_ids.take() {
+                        clip_suppress_new_winrt_ids(
+                            &mut suppressed_winrt_ids,
+                            &previous_ids,
+                            &fetched.items,
+                        );
+                    }
+                }
                 live = fetched.live;
                 winrt_items = fetched.items;
                 winrt_diag = fetched.diagnostic;
@@ -417,6 +542,88 @@ unsafe fn create_listener() -> windows::Win32::Foundation::HWND {
     }
 }
 
+/// Prune captured history past the retention setting,
+/// tombstoning (hash-only) what expired so a WinRT twin
+/// cannot resurrect it. Returns true if anything expired.
+/// Reads retention + pins fresh so Settings/pin changes are
+/// honoured without new worker commands.
+#[cfg(windows)]
+fn prune_expired_captured(
+    captured: &mut Vec<CapturedClip>,
+    tombstones: &mut Vec<ClipTombstone>,
+) -> bool {
+    let pins = crate::config::ClipboardPins::load().keys;
+    let removed = clip_prune_expired(
+        captured,
+        now_unix(),
+        crate::config::clipboard_retention_days(),
+        &pins,
+    );
+    if removed.is_empty() {
+        return false;
+    }
+    for clip in &removed {
+        clip_tombstone_add(tombstones, clip.tombstone());
+    }
+    crate::config::ClipboardHistory::save(captured);
+    crate::config::ClipboardDeleted::save(tombstones);
+    true
+}
+
+/// Current clipboard sequence number, None when Windows
+/// reports 0 (unknown). Seeded at enable (audit H3).
+#[cfg(windows)]
+unsafe fn clipboard_sequence() -> Option<u32> {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    match GetClipboardSequenceNumber() {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Result of reading the current clipboard. OptOut content
+/// is detected before any restorable format is read and is
+/// never stored or tombstoned (audit H1).
+#[cfg(windows)]
+enum CaptureOutcome {
+    Captured(CapturedClip),
+    OptOut,
+    Empty,
+    /// OpenClipboard failed after retries (copying app still
+    /// holds it); the caller may retry briefly.
+    Unavailable,
+}
+
+/// Opt-out check; caller must hold the clipboard open.
+/// Presence formats opt out by being listed;
+/// CanIncludeInClipboardHistory opts out as DWORD 0, and a
+/// present-but-unreadable value fails closed as Some(0).
+#[cfg(windows)]
+unsafe fn clipboard_is_opt_out() -> bool {
+    use windows::core::*;
+    use windows::Win32::System::DataExchange::*;
+    let present = |name: PCWSTR| {
+        let fmt = RegisterClipboardFormatW(name);
+        fmt != 0 && IsClipboardFormatAvailable(fmt).is_ok()
+    };
+    let exclude = present(w!("ExcludeClipboardContentFromMonitorProcessing"));
+    let viewer_ignore = present(w!("Clipboard Viewer Ignore"));
+    let can_include = {
+        let fmt = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        if fmt == 0 || IsClipboardFormatAvailable(fmt).is_err() {
+            None
+        } else {
+            match read_global(fmt, 64) {
+                Some(bytes) if bytes.len() >= 4 => {
+                    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                }
+                _ => Some(0),
+            }
+        }
+    };
+    clip_is_opt_out(exclude, viewer_ignore, can_include)
+}
+
 /// Empty the current Windows clipboard (delete/clear sync):
 /// deleted content must not remain pasteable or be
 /// re-captured on the next refresh.
@@ -440,10 +647,12 @@ unsafe fn clear_current_clipboard(owner: windows::Win32::Foundation::HWND) {
     crate::log::warn("clipboard clear: OpenClipboard failed");
 }
 
-/// Read every restorable format currently on the clipboard.
-/// Retries briefly: the copying app may still hold it open.
+/// Read every restorable format currently on the clipboard,
+/// unless it carries an opt-out format (checked first, before
+/// any content format is read). Retries briefly: the copying
+/// app may still hold it open.
 #[cfg(windows)]
-unsafe fn capture_current(owner: windows::Win32::Foundation::HWND) -> Option<CapturedClip> {
+unsafe fn capture_current(owner: windows::Win32::Foundation::HWND) -> CaptureOutcome {
     use windows::core::*;
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Ole::*;
@@ -464,9 +673,16 @@ unsafe fn capture_current(owner: windows::Win32::Foundation::HWND) -> Option<Cap
         std::thread::sleep(Duration::from_millis(30));
     }
     if !opened {
-        return None;
+        return CaptureOutcome::Unavailable;
     }
-    let mut clip = CapturedClip::default();
+    if clipboard_is_opt_out() {
+        let _ = CloseClipboard();
+        return CaptureOutcome::OptOut;
+    }
+    let mut clip = CapturedClip {
+        captured_unix: now_unix(),
+        ..Default::default()
+    };
 
     // Files (Explorer copy).
     if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
@@ -532,9 +748,9 @@ unsafe fn capture_current(owner: windows::Win32::Foundation::HWND) -> Option<Cap
     }
     let _ = CloseClipboard();
     if clip.is_empty() {
-        None
+        CaptureOutcome::Empty
     } else {
-        Some(clip)
+        CaptureOutcome::Captured(clip)
     }
 }
 
@@ -773,6 +989,10 @@ fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(windows)]
 struct Fetched {
+    /// True only when the WinRT history list was actually
+    /// read; baseline/opt-out suppression waits for this so a
+    /// denied fetch cannot consume it with an empty list.
+    ok: bool,
     items: Vec<ClipItem>,
     live: std::collections::HashMap<
         String,
@@ -788,6 +1008,7 @@ fn fetch_history() -> Fetched {
     use windows::ApplicationModel::DataTransfer::*;
 
     let denied = |history_enabled: bool, diagnostic: String| Fetched {
+        ok: false,
         items: Vec::new(),
         live: HashMap::new(),
         diagnostic,
@@ -830,7 +1051,11 @@ fn fetch_history() -> Fetched {
                 .Id()
                 .map(|h| h.to_string())
                 .unwrap_or_else(|_| format!("item-{i}"));
-            let (kind, preview, hash, image_png) = describe(&item);
+            // describe returns None for opt-out items: they
+            // are not shown, stored, or tombstoned.
+            let Some((kind, preview, hash, image_png)) = describe(&item) else {
+                continue;
+            };
             items.push(ClipItem {
                 id: id.clone(),
                 kind,
@@ -842,6 +1067,7 @@ fn fetch_history() -> Fetched {
         }
     }
     Fetched {
+        ok: true,
         items,
         live,
         diagnostic: String::new(),
@@ -850,18 +1076,35 @@ fn fetch_history() -> Fetched {
 }
 
 fn capture_only_note() -> String {
-    "Windows won't let Brim read Win+V directly, so Brim records every copy itself — text, images and files show here, and Win+V records them too. Items copied before this version can't be imported.".into()
+    "Windows won't let Brim read Win+V directly, so Brim records copies itself — text, images and files show here, and Win+V records them too. Copies marked private by password managers are never recorded, and items copied before enabling can't be imported.".into()
 }
 
-/// Preview + full-content hash for one WinRT history item.
+/// Preview + full-content hash for one WinRT history item,
+/// or None when the item carries a presence opt-out format
+/// (checked before any content is read; whether Windows
+/// preserves these formats in history items is unverified,
+/// so the worker also suppresses ids appearing alongside an
+/// opt-out copy). CanIncludeInClipboardHistory is not
+/// checked here: presence alone does not reveal its DWORD,
+/// and Windows keeps DWORD-0 items out of history itself.
 #[cfg(windows)]
 fn describe(
     item: &windows::ApplicationModel::DataTransfer::ClipboardHistoryItem,
-) -> (ClipKind, String, u64, Option<Vec<u8>>) {
+) -> Option<(ClipKind, String, u64, Option<Vec<u8>>)> {
     use windows::ApplicationModel::DataTransfer::*;
     let Ok(content) = item.Content() else {
-        return (ClipKind::Other, "Clipboard item".into(), 0, None);
+        return Some((ClipKind::Other, "Clipboard item".into(), 0, None));
     };
+    let has_format = |name: &str| {
+        content
+            .Contains(&windows::core::HSTRING::from(name))
+            .unwrap_or(false)
+    };
+    if has_format("ExcludeClipboardContentFromMonitorProcessing")
+        || has_format("Clipboard Viewer Ignore")
+    {
+        return None;
+    }
     let has = |fmt: windows::core::Result<windows::core::HSTRING>| -> bool {
         fmt.and_then(|f| content.Contains(&f)).unwrap_or(false)
     };
@@ -882,11 +1125,11 @@ fn describe(
                 }
                 if !names.is_empty() {
                     let hash = crate::state::art_hash(paths.join("\n").as_bytes());
-                    return (ClipKind::Files, names.join("\n"), hash, None);
+                    return Some((ClipKind::Files, names.join("\n"), hash, None));
                 }
             }
         }
-        return (ClipKind::Files, "Files".into(), 0, None);
+        return Some((ClipKind::Files, "Files".into(), 0, None));
     }
     if has(StandardDataFormats::Bitmap()) {
         let png = content
@@ -901,7 +1144,7 @@ fn describe(
             })
             .and_then(|reference| read_thumbnail(&reference));
         let hash = png.as_deref().map(crate::state::art_hash).unwrap_or(0);
-        return (ClipKind::Image, "Image".into(), hash, png);
+        return Some((ClipKind::Image, "Image".into(), hash, png));
     }
     if has(StandardDataFormats::Text()) {
         if let Ok(op) = content.GetTextAsync() {
@@ -910,13 +1153,13 @@ fn describe(
                 if !text.trim().is_empty() {
                     let hash = crate::state::art_hash(text.as_bytes());
                     let preview: String = text.chars().take(MAX_PREVIEW_CHARS).collect();
-                    return (ClipKind::Text, preview, hash, None);
+                    return Some((ClipKind::Text, preview, hash, None));
                 }
             }
         }
     }
     if has(StandardDataFormats::WebLink()) || has(StandardDataFormats::ApplicationLink()) {
-        return (ClipKind::Other, "Link".into(), 0, None);
+        return Some((ClipKind::Other, "Link".into(), 0, None));
     }
-    (ClipKind::Other, "Clipboard item".into(), 0, None)
+    Some((ClipKind::Other, "Clipboard item".into(), 0, None))
 }

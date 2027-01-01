@@ -3,7 +3,8 @@
 #[cfg(windows)]
 use super::common::*;
 use crate::state::*;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 #[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
@@ -32,38 +33,81 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 //     devices still missing a level (3s timeout, off-thread)
 // Refresh: immediately on page open, every 2.5s while the
 // Devices page is visible, every 15s in background.
-pub fn spawn_devices(tx: Sender<Vec<DeviceItem>>, rx: Receiver<DeviceCmd>) {
+// Disabled Devices page = no work (audit): app.rs mirrors
+// cfg.show_devices here (same gate pattern as
+// win/system.rs; the battery peek is fed by the system
+// poller, not this worker). While disabled: no SetupAPI /
+// WinRT / GATT fetches and no snapshots. Default off so
+// nothing polls before app.rs applies the saved config.
+static DEVICES_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_devices_enabled(enabled: bool) {
+    DEVICES_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn spawn_devices(tx: SyncSender<Vec<DeviceItem>>, rx: Receiver<DeviceCmd>) {
     std::thread::spawn(move || {
-        // WinRT calls (DeviceInformation/Bluetooth) need an
-        // initialized apartment on this thread; without it
-        // FindAllAsync can fail silently and the list stays
-        // empty (suspected contributor to the v9 empty list).
-        unsafe {
-            let _ = windows::Win32::System::WinRT::RoInitialize(
-                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-            );
-        }
-        let mut fast = false;
-        loop {
-            let items = fetch_devices();
-            if tx.send(items).is_err() {
-                return;
-            }
-            let wait = if fast { 2500 } else { 15000 };
-            match rx.recv_timeout(Duration::from_millis(wait)) {
-                Ok(DeviceCmd::Refresh) => {}
-                Ok(DeviceCmd::SetFast(f)) => fast = f,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(_) => {}
-            }
-            // Drain queued control messages without extra fetches.
-            while let Ok(cmd) = rx.try_recv() {
-                if let DeviceCmd::SetFast(f) = cmd {
-                    fast = f;
-                }
-            }
-        }
+        let reason = devices_worker(tx, rx);
+        crate::log::warn(&format!("devices worker exiting: {reason}"));
     });
+}
+
+fn devices_worker(tx: SyncSender<Vec<DeviceItem>>, rx: Receiver<DeviceCmd>) -> &'static str {
+    // WinRT calls (DeviceInformation/Bluetooth) need an
+    // initialized apartment on this thread; without it
+    // FindAllAsync can fail silently and the list stays
+    // empty (suspected contributor to the v9 empty list).
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        );
+    }
+    let mut fast = false;
+    let mut was_enabled = false;
+    loop {
+        if !DEVICES_ENABLED.load(Ordering::Relaxed) {
+            if was_enabled {
+                was_enabled = false;
+                crate::log::info("devices worker disabled; polling stopped");
+            }
+            // Park until re-enabled. SetFast is still
+            // tracked; Refresh is ignored (enabling
+            // triggers a fetch on the next loop). app.rs
+            // also sends Refresh on enable to wake the
+            // long background wait below immediately.
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(DeviceCmd::SetFast(f)) => fast = f,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return "command channel closed";
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if !was_enabled {
+            was_enabled = true;
+            crate::log::info("devices worker enabled");
+        }
+        let items = fetch_devices();
+        if !send_latest(&tx, items) {
+            return "snapshot channel closed";
+        }
+        let wait = if fast { 2500 } else { 15000 };
+        match rx.recv_timeout(Duration::from_millis(wait)) {
+            Ok(DeviceCmd::Refresh) => {}
+            Ok(DeviceCmd::SetFast(f)) => fast = f,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return "command channel closed";
+            }
+            Err(_) => {}
+        }
+        // Drain queued control messages without extra fetches.
+        while let Ok(cmd) = rx.try_recv() {
+            if let DeviceCmd::SetFast(f) = cmd {
+                fast = f;
+            }
+        }
+    }
 }
 
 struct RawDevice {
@@ -608,16 +652,26 @@ fn winrt_devices() -> Vec<RawDevice> {
 /// hard 3s timeout so a sleepy device cannot stall the list.
 fn gatt_battery(device_id: &str) -> Option<u8> {
     let id = device_id.to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         unsafe {
             let _ = windows::Win32::System::WinRT::RoInitialize(
                 windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
             );
         }
-        let _ = tx.send(gatt_battery_inner(&id));
+        let _ = tx.try_send(gatt_battery_inner(&id));
     });
-    rx.recv_timeout(Duration::from_secs(3)).ok().flatten()
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(level) => level,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            crate::log::warn("GATT battery read timed out; helper thread may be stuck");
+            None
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            crate::log::warn("GATT battery helper exited without a result");
+            None
+        }
+    }
 }
 
 fn gatt_battery_inner(device_id: &str) -> Option<u8> {

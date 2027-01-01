@@ -8,213 +8,367 @@
 //! allowed, video-only fallback), saved to the configured
 //! folder. Permission denial / no camera = clear status
 //! text in the page, never a crash or hang.
+//! Microphone (audit): preview/photo initialize Video-only,
+//! so the mic is never opened just to show the page.
+//! Recording re-initializes AudioAndVideo (video-only
+//! fallback if the mic is denied), and stopping a recording
+//! re-initializes back to Video-only.
 #![allow(unused_imports)]
 #[cfg(windows)]
 use super::common::*;
 use crate::state::*;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 #[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(not(windows))]
-pub fn spawn_camera(_tx: Sender<CameraState>, _rx: Receiver<CameraCmd>) {}
+pub fn spawn_camera(_tx: SyncSender<CameraState>, _rx: Receiver<CameraCmd>) {}
 
 #[cfg(windows)]
-pub fn spawn_camera(tx: Sender<CameraState>, rx: Receiver<CameraCmd>) {
+pub fn spawn_camera(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) {
     std::thread::spawn(move || {
-        ro_init_mta();
-        use windows::Devices::Enumeration::*;
-        use windows::Graphics::Imaging::*;
-        use windows::Media::Capture::Frames::*;
-        use windows::Media::Capture::*;
-        use windows::Media::MediaProperties::*;
-        use windows::Storage::*;
+        let reason = camera_worker(tx, rx);
+        crate::log::warn(&format!("camera worker exiting: {reason}"));
+    });
+}
 
-        let mut capture: Option<MediaCapture> = None;
-        let mut reader: Option<MediaFrameReader> = None;
-        let mut folder = String::new();
-        let mut recording = false;
-        let mut photo_png = false;
-        let mut video_quality = 0u32;
-        let mut frames_seen = 0u64;
-        let mut frame_errors = 0u64;
-        let mut status = String::new();
-        let mut last_saved = String::new();
-        let mut last_frame_at = std::time::Instant::now() - Duration::from_secs(1);
+#[cfg(windows)]
+fn camera_worker(tx: SyncSender<CameraState>, rx: Receiver<CameraCmd>) -> &'static str {
+    ro_init_mta();
+    use windows::Devices::Enumeration::*;
+    use windows::Graphics::Imaging::*;
+    use windows::Media::Capture::Frames::*;
+    use windows::Media::Capture::*;
+    use windows::Media::MediaProperties::*;
+    use windows::Storage::*;
 
-        let publish = |tx: &Sender<CameraState>,
-                       status: &str,
-                       frame: Option<(u32, u32, Vec<u8>)>,
-                       recording: bool,
-                       last_saved: &str|
-         -> bool {
-            tx.send(CameraState {
-                status: status.to_string(),
-                frame,
-                recording,
-                last_saved: last_saved.to_string(),
-            })
-            .is_ok()
+    let mut capture: Option<MediaCapture> = None;
+    let mut reader: Option<MediaFrameReader> = None;
+    let mut folder = String::new();
+    let mut recording = false;
+    // True only while the capture is AudioAndVideo
+    // (i.e. during a recording); preview/photo are
+    // always Video-only so the mic stays closed.
+    let mut with_audio = false;
+    let mut photo_png = false;
+    let mut video_quality = 0u32;
+    let mut frames_seen = 0u64;
+    let mut frame_errors = 0u64;
+    let mut status = String::new();
+    let mut last_saved = String::new();
+    let mut last_frame_at = std::time::Instant::now() - Duration::from_secs(1);
+
+    // Bounded(1) snapshot channel: frames are
+    // latest-wins (drop when the UI has not taken the
+    // previous one; the next frame re-sends status too).
+    // Status-only publishes retry briefly so a momentarily
+    // full channel cannot lose e.g. "Saved ..." when no
+    // further frame is coming. False = UI gone.
+    let publish = |tx: &SyncSender<CameraState>,
+                   status: &str,
+                   frame: Option<(u32, u32, Vec<u8>)>,
+                   recording: bool,
+                   last_saved: &str,
+                   important: bool|
+     -> bool {
+        let mut state = CameraState {
+            status: status.to_string(),
+            frame,
+            recording,
+            last_saved: last_saved.to_string(),
         };
+        let attempts = if important { 20 } else { 1 };
+        for attempt in 0..attempts {
+            match tx.try_send(state) {
+                Ok(()) => return true,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(returned)) => {
+                    state = returned;
+                    if attempt + 1 < attempts {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+        true
+    };
 
-        loop {
-            let timeout = if reader.is_some() {
-                Duration::from_millis(66)
-            } else {
-                Duration::from_millis(500)
-            };
-            match rx.recv_timeout(timeout) {
-                Ok(CameraCmd::Start {
-                    folder: f,
-                    photo_png: png,
-                    video_quality: quality,
-                }) => {
-                    folder = f;
-                    photo_png = png;
-                    video_quality = quality;
-                    if capture.is_some() {
-                        continue;
+    loop {
+        let timeout = if reader.is_some() {
+            Duration::from_millis(66)
+        } else {
+            Duration::from_millis(500)
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(CameraCmd::Start {
+                folder: f,
+                photo_png: png,
+                video_quality: quality,
+            }) => {
+                folder = f;
+                photo_png = png;
+                video_quality = quality;
+                if capture.is_some() {
+                    continue;
+                }
+                status = "Starting camera…".into();
+                if !publish(&tx, &status, None, recording, &last_saved, true) {
+                    return "snapshot channel closed";
+                }
+                // Video-only: no microphone for preview.
+                match start_capture(StreamingCaptureMode::Video) {
+                    Ok((cap, read)) => {
+                        capture = Some(cap);
+                        reader = Some(read);
+                        with_audio = false;
+                        status = "Camera on — waiting for first frame…".into();
+                        frames_seen = 0;
+                        frame_errors = 0;
                     }
-                    status = "Starting camera…".into();
-                    if !publish(&tx, &status, None, recording, &last_saved) {
-                        return;
+                    Err(msg) => {
+                        crate::log::warn(&format!("camera start failed: {msg}"));
+                        status = msg;
+                        capture = None;
+                        reader = None;
+                        with_audio = false;
                     }
-                    match start_capture() {
-                        Ok((cap, read)) => {
-                            capture = Some(cap);
-                            reader = Some(read);
+                }
+                if !publish(&tx, &status, None, recording, &last_saved, true) {
+                    return "snapshot channel closed";
+                }
+            }
+            Ok(CameraCmd::Stop) => {
+                if recording {
+                    if let Some(cap) = &capture {
+                        if let Ok(op) = cap.StopRecordAsync() {
+                            let _ = wait_action(&op, Duration::from_secs(5));
+                        }
+                    }
+                    recording = false;
+                }
+                if let Some(read) = reader.take() {
+                    if let Ok(op) = read.StopAsync() {
+                        let _ = wait_action(&op, Duration::from_secs(3));
+                    }
+                }
+                capture = None;
+                with_audio = false;
+                status = String::new();
+                if !publish(&tx, &status, None, recording, &last_saved, true) {
+                    return "snapshot channel closed";
+                }
+            }
+            Ok(CameraCmd::Photo) => {
+                if let Some(cap) = &capture {
+                    match save_photo(cap, &folder, photo_png) {
+                        Ok(name) => {
+                            last_saved = format!("Saved {name}");
                             status = "Camera on — waiting for first frame…".into();
                             frames_seen = 0;
                             frame_errors = 0;
                         }
-                        Err(msg) => {
-                            status = msg;
-                            capture = None;
-                            reader = None;
-                        }
+                        Err(e) => status = format!("Photo failed: {e}"),
                     }
-                    if !publish(&tx, &status, None, recording, &last_saved) {
-                        return;
+                    if !publish(&tx, &status, None, recording, &last_saved, true) {
+                        return "snapshot channel closed";
                     }
                 }
-                Ok(CameraCmd::Stop) => {
+            }
+            Ok(CameraCmd::ToggleRecord) => {
+                if capture.is_some() {
                     if recording {
-                        if let Some(cap) = &capture {
-                            if let Ok(op) = cap.StopRecordAsync() {
-                                let _ = wait_action(&op, Duration::from_secs(5));
-                            }
-                        }
-                        recording = false;
-                    }
-                    if let Some(read) = reader.take() {
-                        if let Ok(op) = read.StopAsync() {
-                            let _ = wait_action(&op, Duration::from_secs(3));
-                        }
-                    }
-                    capture = None;
-                    status = String::new();
-                    if !publish(&tx, &status, None, recording, &last_saved) {
-                        return;
-                    }
-                }
-                Ok(CameraCmd::Photo) => {
-                    if let Some(cap) = &capture {
-                        match save_photo(cap, &folder, photo_png) {
-                            Ok(name) => {
-                                last_saved = format!("Saved {name}");
+                        let stopped = capture
+                            .as_ref()
+                            .map(|cap| {
+                                cap.StopRecordAsync()
+                                    .map_err(|e| format!("{e}"))
+                                    .and_then(|op| wait_action(&op, Duration::from_secs(8)))
+                            })
+                            .unwrap_or_else(|| Err("camera gone".into()));
+                        match stopped {
+                            Ok(()) => {
+                                recording = false;
                                 status = "Camera on — waiting for first frame…".into();
                                 frames_seen = 0;
                                 frame_errors = 0;
+                                // Mic closes again: back to
+                                // Video-only preview.
+                                if with_audio {
+                                    with_audio = false;
+                                    if let Err(e) = reinit_capture(
+                                        &mut capture,
+                                        &mut reader,
+                                        StreamingCaptureMode::Video,
+                                    ) {
+                                        crate::log::warn(&format!(
+                                            "camera preview restart after recording failed: {e}"
+                                        ));
+                                        status = format!(
+                                            "Recording saved, but preview failed to restart: {e}"
+                                        );
+                                    }
+                                }
                             }
-                            Err(e) => status = format!("Photo failed: {e}"),
+                            Err(e) => status = format!("Stop recording failed: {e}"),
                         }
-                        if !publish(&tx, &status, None, recording, &last_saved) {
-                            return;
-                        }
-                    }
-                }
-                Ok(CameraCmd::ToggleRecord) => {
-                    if let Some(cap) = &capture {
-                        if recording {
-                            match cap
-                                .StopRecordAsync()
-                                .map_err(|e| format!("{e}"))
-                                .and_then(|op| wait_action(&op, Duration::from_secs(8)))
-                            {
+                    } else {
+                        // Open the mic only now, for the
+                        // recording. If it is denied, fall
+                        // back to a video-only recording
+                        // (previous behavior).
+                        if !with_audio {
+                            match reinit_capture(
+                                &mut capture,
+                                &mut reader,
+                                StreamingCaptureMode::AudioAndVideo,
+                            ) {
                                 Ok(()) => {
-                                    recording = false;
-                                    status = "Camera on — waiting for first frame…".into();
+                                    with_audio = true;
                                     frames_seen = 0;
                                     frame_errors = 0;
                                 }
-                                Err(e) => status = format!("Stop recording failed: {e}"),
+                                Err(e) => {
+                                    crate::log::warn(&format!(
+                                        "microphone unavailable, recording video-only: {e}"
+                                    ));
+                                    match reinit_capture(
+                                        &mut capture,
+                                        &mut reader,
+                                        StreamingCaptureMode::Video,
+                                    ) {
+                                        Ok(()) => {
+                                            with_audio = false;
+                                            frames_seen = 0;
+                                            frame_errors = 0;
+                                        }
+                                        Err(e2) => {
+                                            status = format!("Recording failed: {e2}");
+                                        }
+                                    }
+                                }
                             }
-                        } else {
-                            match start_recording(cap, &folder, video_quality) {
+                        }
+                        if capture.is_some() {
+                            let started = capture
+                                .as_ref()
+                                .map(|cap| start_recording(cap, &folder, video_quality))
+                                .unwrap_or_else(|| Err("camera gone".into()));
+                            match started {
                                 Ok(name) => {
                                     recording = true;
                                     last_saved = format!("Recording {name}");
                                     status = "Recording…".into();
                                 }
-                                Err(e) => status = format!("Recording failed: {e}"),
+                                Err(e) => {
+                                    status = format!("Recording failed: {e}");
+                                    // Do not leave the mic open
+                                    // for plain preview.
+                                    if with_audio {
+                                        with_audio = false;
+                                        if let Err(e2) = reinit_capture(
+                                            &mut capture,
+                                            &mut reader,
+                                            StreamingCaptureMode::Video,
+                                        ) {
+                                            crate::log::warn(&format!(
+                                                    "camera preview restart after failed recording failed: {e2}"
+                                                ));
+                                            status = format!(
+                                                    "Recording failed: {e}; preview failed to restart: {e2}"
+                                                );
+                                        } else {
+                                            frames_seen = 0;
+                                            frame_errors = 0;
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        if !publish(&tx, &status, None, recording, &last_saved) {
-                            return;
                         }
                     }
+                    if !publish(&tx, &status, None, recording, &last_saved, true) {
+                        return "snapshot channel closed";
+                    }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            pump_messages();
-            // Preview frames, throttled to ~15fps, downscaled
-            // in the page texture step. Latest frame only.
-            if let Some(read) = &reader {
-                if last_frame_at.elapsed() >= Duration::from_millis(66) {
-                    match grab_frame(read) {
-                        Ok(frame) => {
-                            last_frame_at = std::time::Instant::now();
-                            frames_seen += 1;
-                            if frames_seen == 1 {
-                                crate::log::info(&format!(
-                                    "camera first frame {}x{}",
-                                    frame.0, frame.1
-                                ));
-                                if status.contains("waiting") {
-                                    status = "Camera on".into();
-                                }
-                            }
-                            if !publish(&tx, &status, Some(frame), recording, &last_saved) {
-                                return;
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return "command channel closed";
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        pump_messages();
+        // Preview frames, throttled to ~15fps, downscaled
+        // in the page texture step. Latest frame only.
+        if let Some(read) = &reader {
+            if last_frame_at.elapsed() >= Duration::from_millis(66) {
+                match grab_frame(read) {
+                    Ok(frame) => {
+                        last_frame_at = std::time::Instant::now();
+                        frames_seen += 1;
+                        if frames_seen == 1 {
+                            crate::log::info(&format!(
+                                "camera first frame {}x{}",
+                                frame.0, frame.1
+                            ));
+                            if status.contains("waiting") {
+                                status = "Camera on".into();
                             }
                         }
-                        Err(why) => {
-                            frame_errors += 1;
-                            if frame_errors == 1 || frame_errors % 150 == 0 {
-                                crate::log::error(&format!(
-                                    "camera frame failed ({frame_errors}): {why}"
-                                ));
-                            }
-                            if frames_seen == 0 && frame_errors > 90 {
-                                status = format!(
+                        if !publish(&tx, &status, Some(frame), recording, &last_saved, false) {
+                            return "snapshot channel closed";
+                        }
+                    }
+                    Err(why) => {
+                        frame_errors += 1;
+                        if frame_errors == 1 || frame_errors % 150 == 0 {
+                            crate::log::error(&format!(
+                                "camera frame failed ({frame_errors}): {why}"
+                            ));
+                        }
+                        if frames_seen == 0 && frame_errors > 90 {
+                            status = format!(
                                     "Camera is on but no preview frames arrived ({why}). Try reopening this page."
                                 );
-                                if !publish(&tx, &status, None, recording, &last_saved) {
-                                    return;
-                                }
-                                frame_errors = 0;
+                            if !publish(&tx, &status, None, recording, &last_saved, true) {
+                                return "snapshot channel closed";
                             }
+                            frame_errors = 0;
                         }
                     }
                 }
             }
         }
-    });
+    }
+}
+
+/// Stop the preview reader and re-initialize the capture in
+/// `mode` (Video <-> AudioAndVideo transitions around a
+/// recording). On failure both are left empty.
+#[cfg(windows)]
+fn reinit_capture(
+    capture: &mut Option<windows::Media::Capture::MediaCapture>,
+    reader: &mut Option<windows::Media::Capture::Frames::MediaFrameReader>,
+    mode: windows::Media::Capture::StreamingCaptureMode,
+) -> Result<(), String> {
+    if let Some(read) = reader.take() {
+        if let Ok(op) = read.StopAsync() {
+            let _ = wait_action(&op, Duration::from_secs(3));
+        }
+    }
+    *capture = None;
+    match start_capture(mode) {
+        Ok((cap, read)) => {
+            *capture = Some(cap);
+            *reader = Some(read);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(windows)]
-fn start_capture() -> Result<
+fn start_capture(
+    mode: windows::Media::Capture::StreamingCaptureMode,
+) -> Result<
     (
         windows::Media::Capture::MediaCapture,
         windows::Media::Capture::Frames::MediaFrameReader,
@@ -237,14 +391,11 @@ fn start_capture() -> Result<
         .and_then(|d| d.Id())
         .map_err(|e| format!("Camera check failed: {e}"))?;
 
-    // AudioAndVideo first (recordings get sound); if the mic
-    // permission blocks it, fall back to video-only. Camera
-    // privacy denial surfaces here as an init error.
-    let mut last_err = String::new();
-    for mode in [
-        StreamingCaptureMode::AudioAndVideo,
-        StreamingCaptureMode::Video,
-    ] {
+    // Exactly the requested mode: Video for preview/photo
+    // (mic never opened), AudioAndVideo only while recording.
+    // Camera/mic privacy denial surfaces here as an init error.
+    let last_err;
+    {
         let capture = MediaCapture::new().map_err(|e| format!("Camera failed: {e}"))?;
         let settings =
             MediaCaptureInitializationSettings::new().map_err(|e| format!("Camera failed: {e}"))?;
@@ -320,9 +471,15 @@ fn start_capture() -> Result<
             Err(e) => last_err = e,
         }
     }
-    Err(format!(
-        "Camera blocked or busy. Allow camera access in Windows Settings → Privacy → Camera, then reopen this page. ({last_err})"
-    ))
+    if mode == StreamingCaptureMode::AudioAndVideo {
+        Err(format!(
+            "Microphone blocked or busy. Allow microphone access in Windows Settings → Privacy → Microphone. ({last_err})"
+        ))
+    } else {
+        Err(format!(
+            "Camera blocked or busy. Allow camera access in Windows Settings → Privacy → Camera, then reopen this page. ({last_err})"
+        ))
+    }
 }
 
 #[cfg(windows)]
