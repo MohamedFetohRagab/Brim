@@ -180,6 +180,12 @@ jobs:
     # PNGs + log as artifact "brim-smoke-screenshots".
     # Limits: runner session is a real interactive desktop but
     # no camera/mic/media, GPU is software rendering, DPI 100%.
+    # Diagnostics: whatever happens (crash, hang, missing
+    # marker), shots/ must contain the Brim log
+    # (%APPDATA%\Brim\log.txt), the marker list, the process
+    # state/exit code and a failure screenshot, and the same
+    # must be printed to the job log. Run 31 failed with no
+    # shots and no log at all, which made it undiagnosable.
     runs-on: windows-latest
     needs: build-windows
     steps:
@@ -191,95 +197,227 @@ jobs:
         run: Expand-Archive brim-windows.zip -DestinationPath app -Force
       - name: Run Brim smoke cycle + screenshots
         shell: pwsh
-        timeout-minutes: 5
+        timeout-minutes: 6
         run: |
-          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          Add-Type @"
-          using System; using System.Runtime.InteropServices;
-          public class Win {
-            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
-            [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-            [DllImport("user32.dll")] public static extern bool EnumWindows(Func<IntPtr,IntPtr,bool> cb, IntPtr l);
-            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-          }
-          "@
-          # Hide every console/terminal window so nothing covers
-          # the notch (previous run: runner terminal on top).
-          [Win]::ShowWindow([Win]::GetConsoleWindow(), 0) | Out-Null
-          Get-Process -Name WindowsTerminal,conhost,cmd,powershell,pwsh -ErrorAction SilentlyContinue |
-            ForEach-Object { if ($_.MainWindowHandle -ne 0) { [Win]::ShowWindow($_.MainWindowHandle, 0) | Out-Null } }
-          # Plain desktop behind the notch.
-          Set-ItemProperty 'HKCU:\Control Panel\Desktop' Wallpaper '' -ErrorAction SilentlyContinue
+          $ErrorActionPreference = "Continue"
+          # Artifact dirs first: even an early failure below
+          # leaves something to upload and read.
           New-Item -ItemType Directory -Force shots,markers | Out-Null
-          $env:BRIM_SMOKE = "1"
-          $env:BRIM_SMOKE_DIR = (Resolve-Path markers).Path
-          $p = Start-Process .\app\brim.exe -PassThru -WindowStyle Hidden
-          $pages = @("music","notifications","devices","pen","timer","water","apps","shelf","clipboard","notes","camera","settings")
-          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          for ($i=0; $i -lt $pages.Count; $i++) {
-            $marker = "markers\$($i.ToString('00'))-$($pages[$i]).ready"
-            $deadline = (Get-Date).AddSeconds(20)
-            while (-not (Test-Path $marker)) {
-              if ($p.HasExited) { throw "Brim exited before $($pages[$i]) marker" }
-              if ((Get-Date) -gt $deadline) { throw "timeout waiting $marker" }
-              Start-Sleep -Milliseconds 100
+          $pages = @("music","notifications","devices","pen","timer","water","apps","shelf","clipboard","notes","camera","capsule","settings")
+          $brimLog = Join-Path $env:APPDATA "Brim\log.txt"
+          $script:proc = $null
+          function Save-Diagnostics([string]$why) {
+            $lines = @("reason: $why", "time: $(Get-Date -Format o)")
+            if ($script:proc) {
+              try { $script:proc.Refresh() } catch {}
+              $lines += "pid: $($script:proc.Id)"
+              $lines += "hasExited: $($script:proc.HasExited)"
+              if ($script:proc.HasExited) {
+                try { $script:proc.WaitForExit() } catch {}
+                $lines += "exitCode: $($script:proc.ExitCode)"
+              }
+            } else { $lines += "process: never started" }
+            $lines += "markers present:"
+            $lines += @(Get-ChildItem markers -ErrorAction SilentlyContinue |
+              ForEach-Object { "  $($_.Name)" })
+            $lines += "shots present:"
+            $lines += @(Get-ChildItem shots -ErrorAction SilentlyContinue |
+              ForEach-Object { "  $($_.Name) $($_.Length)" })
+            $lines += "brim log path: $brimLog (exists: $(Test-Path $brimLog))"
+            $lines | Tee-Object shots\diagnostics.txt | Write-Host
+            if (Test-Path $brimLog) {
+              Copy-Item $brimLog shots\brim-log.txt -Force -ErrorAction SilentlyContinue
+              Write-Host "----- %APPDATA%\Brim\log.txt (tail) -----"
+              Get-Content $brimLog -Tail 200 -ErrorAction SilentlyContinue | Write-Host
+              Write-Host "----- end brim log -----"
+            } else {
+              Write-Host "::warning::no Brim log at $brimLog - app may have died before log::init or never started"
             }
-            # Re-hide consoles, bring Brim topmost/front.
-            [Win]::ShowWindow([Win]::GetConsoleWindow(), 0) | Out-Null
+            Copy-Item markers\*.ready shots\ -Force -ErrorAction SilentlyContinue
+          }
+          function Save-Shot([string]$name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $bmp.Save("shots\$($i.ToString('00'))-$($pages[$i])-full.png")
+            $bmp.Save("shots\$name-full.png")
             # Crop top-center notch region (expanded 440x268
             # plus margin, DPI 100% on runner).
             $cw = 560; $ch = 340
             $cx = [int](($b.Width - $cw) / 2)
             $crop = $bmp.Clone((New-Object System.Drawing.Rectangle $cx,0,$cw,$ch), $bmp.PixelFormat)
-            $crop.Save("shots\$($i.ToString('00'))-$($pages[$i]).png")
+            $crop.Save("shots\$name.png")
             $crop.Dispose(); $g.Dispose(); $bmp.Dispose()
-            Write-Host "shot $($pages[$i])"
           }
-          $deadline = (Get-Date).AddSeconds(20)
-          while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; throw "Brim did not exit after smoke cycle" }
-          $p.WaitForExit()
-          "exit code: $($p.ExitCode)" | Tee-Object shots\result.txt
-          if ($p.ExitCode -ne 0) { throw "Brim smoke exited with code $($p.ExitCode), expected 0" }
-          $count = (Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full').Count
-          if ($count -ne 12) { throw "expected 12 page shots, got $count" }
-          # Content assertion: a blank or obscured shot must
-          # fail, not just exist. Sample the crop; a real page
-          # has many colours and no single colour covering
-          # >95% (desktop + notch background together are far
-          # below that). A blank/black/covered shot trips both.
-          foreach ($shot in Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full') {
-            $img = [System.Drawing.Bitmap]::FromFile($shot.FullName)
-            $colors = @{}
-            $samples = 0
-            for ($y = 0; $y -lt $img.Height; $y += 4) {
-              for ($x = 0; $x -lt $img.Width; $x += 4) {
-                $argb = $img.GetPixel($x, $y).ToArgb()
-                $colors[$argb] = 1 + [int]$colors[$argb]
-                $samples++
-              }
+          try {
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public class Win {
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+            [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            delegate bool EnumProc(IntPtr h, IntPtr l);
+            public static IntPtr FindWindowForPid(int pid) {
+              // Prefer a visible top-level window (the notch);
+              // fall back to the first window owned by the pid
+              // so the caller can show it if it stayed hidden.
+              IntPtr first = IntPtr.Zero, visible = IntPtr.Zero;
+              EnumWindows((h, l) => {
+                uint p; GetWindowThreadProcessId(h, out p);
+                if (p == (uint)pid) {
+                  if (first == IntPtr.Zero) first = h;
+                  if (IsWindowVisible(h)) { visible = h; return false; }
+                }
+                return true;
+              }, IntPtr.Zero);
+              return visible != IntPtr.Zero ? visible : first;
             }
-            $img.Dispose()
-            $dominant = ($colors.Values | Measure-Object -Maximum).Maximum
-            $share = $dominant / $samples
-            Write-Host "$($shot.Name): $($colors.Count) sampled colours, dominant $([math]::Round($share * 100, 1))%"
-            if ($colors.Count -lt 20) { throw "$($shot.Name) looks blank: only $($colors.Count) sampled colours" }
-            if ($share -gt 0.95) { throw "$($shot.Name) looks blank/obscured: one colour covers $([math]::Round($share * 100, 1))%" }
           }
-          Get-ChildItem shots | Select-Object Name,Length
+          "@
+            if (-not (Test-Path .\app\brim.exe)) { throw "app\brim.exe missing after unpack" }
+            Get-Item .\app\brim.exe | Select-Object FullName,Length | Format-List | Out-String | Write-Host
+            # Hide every console/terminal window so nothing
+            # covers the notch (a previous run had the runner
+            # terminal on top). Never hide Brim itself.
+            [Win]::ShowWindow([Win]::GetConsoleWindow(), 0) | Out-Null
+            Get-Process -Name WindowsTerminal,conhost,cmd,powershell,pwsh -ErrorAction SilentlyContinue |
+              ForEach-Object { if ($_.MainWindowHandle -ne 0) { [Win]::ShowWindow($_.MainWindowHandle, 0) | Out-Null } }
+            # Plain desktop behind the notch.
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' Wallpaper '' -ErrorAction SilentlyContinue
+            # Fresh log so the artifact shows only this run.
+            Remove-Item $brimLog -Force -ErrorAction SilentlyContinue
+            $env:BRIM_SMOKE = "1"
+            $env:BRIM_SMOKE_DIR = (Resolve-Path markers).Path
+            $env:RUST_BACKTRACE = "1"
+            Write-Host "launching brim.exe (BRIM_SMOKE_DIR=$env:BRIM_SMOKE_DIR, log=$brimLog)"
+            # NO -WindowStyle Hidden: it passes SW_HIDE as the
+            # process startup show command, which can keep the
+            # (initially hidden, then shown by the app) notch
+            # window hidden for the whole run - no visible
+            # notch, blank shots. Brim is a GUI-subsystem app
+            # with no console, so a normal start shows only
+            # the notch.
+            $script:proc = Start-Process .\app\brim.exe -PassThru `
+              -WorkingDirectory (Resolve-Path app).Path `
+              -RedirectStandardOutput shots\brim-stdout.txt `
+              -RedirectStandardError shots\brim-stderr.txt
+            $p = $script:proc
+            $null = $p.Handle  # cache handle so ExitCode reads after exit
+            Write-Host "brim pid $($p.Id)"
+            Start-Sleep -Seconds 2
+            $p.Refresh()
+            if ($p.HasExited) {
+              $p.WaitForExit()
+              throw "Brim exited during startup with code $($p.ExitCode) (see brim log below)"
+            }
+            for ($i=0; $i -lt $pages.Count; $i++) {
+              $marker = "markers\$($i.ToString('00'))-$($pages[$i]).ready"
+              $deadline = (Get-Date).AddSeconds(25)
+              while (-not (Test-Path $marker)) {
+                $p.Refresh()
+                if ($p.HasExited) {
+                  $p.WaitForExit()
+                  throw "Brim exited (code $($p.ExitCode)) before $($pages[$i]) marker $marker"
+                }
+                if ((Get-Date) -gt $deadline) { throw "timeout waiting $marker" }
+                Start-Sleep -Milliseconds 100
+              }
+              # Re-hide consoles; make sure the notch window
+              # itself is shown and in front before capturing.
+              [Win]::ShowWindow([Win]::GetConsoleWindow(), 0) | Out-Null
+              $hwnd = [Win]::FindWindowForPid($p.Id)
+              if ($hwnd -ne [IntPtr]::Zero) {
+                if (-not [Win]::IsWindowVisible($hwnd)) {
+                  Write-Host "::warning::Brim window $hwnd not visible on $($pages[$i]); showing it"
+                  [Win]::ShowWindow($hwnd, 5) | Out-Null  # SW_SHOW
+                }
+                [Win]::SetForegroundWindow($hwnd) | Out-Null
+              } else {
+                Write-Host "::warning::no top-level window found for Brim pid $($p.Id) on $($pages[$i])"
+              }
+              Start-Sleep -Milliseconds 300
+              Save-Shot "$($i.ToString('00'))-$($pages[$i])"
+              Write-Host "shot $($pages[$i])"
+            }
+            $deadline = (Get-Date).AddSeconds(25)
+            while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 200; $p.Refresh()
+            }
+            if (-not $p.HasExited) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw "Brim did not exit after smoke cycle"
+            }
+            $p.WaitForExit()
+            "exit code: $($p.ExitCode)" | Tee-Object shots\result.txt | Write-Host
+            if ($p.ExitCode -ne 0) { throw "Brim smoke exited with code $($p.ExitCode), expected 0" }
+            $count = (Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full').Count
+            if ($count -ne $pages.Count) { throw "expected $($pages.Count) page shots, got $count" }
+            # Content assertion: a blank or obscured shot must
+            # fail, not just exist. Sample the crop; a real page
+            # has many colours and no single colour covering
+            # >95% (desktop + notch background together are far
+            # below that). A blank/black/covered shot trips both.
+            foreach ($shot in Get-ChildItem shots\*.png | Where-Object Name -NotMatch '-full') {
+              $img = [System.Drawing.Bitmap]::FromFile($shot.FullName)
+              $colors = @{}
+              $samples = 0
+              for ($y = 0; $y -lt $img.Height; $y += 4) {
+                for ($x = 0; $x -lt $img.Width; $x += 4) {
+                  $argb = $img.GetPixel($x, $y).ToArgb()
+                  $colors[$argb] = 1 + [int]$colors[$argb]
+                  $samples++
+                }
+              }
+              $img.Dispose()
+              $dominant = ($colors.Values | Measure-Object -Maximum).Maximum
+              $share = $dominant / $samples
+              Write-Host "$($shot.Name): $($colors.Count) sampled colours, dominant $([math]::Round($share * 100, 1))%"
+              if ($colors.Count -lt 20) { throw "$($shot.Name) looks blank: only $($colors.Count) sampled colours" }
+              if ($share -gt 0.95) { throw "$($shot.Name) looks blank/obscured: one colour covers $([math]::Round($share * 100, 1))%" }
+            }
+            Get-ChildItem shots | Select-Object Name,Length | Format-Table | Out-String | Write-Host
+          } catch {
+            $msg = $_.Exception.Message
+            Write-Host "::error::smoke failed: $msg"
+            # A failure screenshot + full diagnostics in the
+            # artifact and the job log, then fail the step.
+            try { Save-Shot "failure" } catch { Write-Host "failure screenshot failed: $($_.Exception.Message)" }
+            Save-Diagnostics $msg
+            if ($script:proc -and -not $script:proc.HasExited) {
+              Stop-Process -Id $script:proc.Id -Force -ErrorAction SilentlyContinue
+            }
+            throw
+          }
+          Save-Diagnostics "smoke cycle ok"
+      # Redundant dump: runs even if the step above was killed
+      # (timeout) before its own catch could write diagnostics.
+      - name: Dump Brim log + markers
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $brimLog = Join-Path $env:APPDATA "Brim\log.txt"
+          Write-Host "brim log: $brimLog (exists: $(Test-Path $brimLog))"
+          if (Test-Path $brimLog) {
+            Copy-Item $brimLog shots\brim-log.txt -Force -ErrorAction SilentlyContinue
+            Get-Content $brimLog -Tail 200 -ErrorAction SilentlyContinue | Write-Host
+          }
+          Write-Host "markers:"; Get-ChildItem markers -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
+          Write-Host "shots:"; Get-ChildItem shots -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name) $($_.Length)" }
+          exit 0
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: brim-smoke-screenshots
-          path: shots/
-
+          path: |
+            shots/
+            markers/
+          if-no-files-found: warn
   publish:
     # Release gate: publishing only happens after the build, the
     # Windows unit tests, and the real-Windows smoke cycle (exit
