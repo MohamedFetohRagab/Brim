@@ -37,6 +37,14 @@ const MAX_THUMB_PX: u32 = 256;
 const MAX_THUMB_CACHE: usize = 24;
 /// Classification cache entries, FIFO.
 const MAX_CLASSIFY_CACHE: usize = 64;
+/// Extra space above the action row while the QR panel is
+/// open. The wrapped two-line preview ends right where the
+/// expanded area begins, so without this the buttons sat
+/// ~2px under the second line (2 Jan 2027 user screenshot:
+/// link text stuck to the actions row). 14px moves the
+/// buttons down so both lines breathe; the QR panel and
+/// its Save/X icons are untouched.
+const QR_ACTIONS_TOP_SPACE: f32 = 14.0;
 
 pub struct ClipPageState {
     pub pins: ClipboardPins,
@@ -358,7 +366,21 @@ pub fn ui(
                     // + 8 top/bottom pad = 138 total, so the
                     // card barely grows. Text narrows/wraps
                     // beside the panel only while QR is open.
-                    138.0 + if has_message { 22.0 } else { 0.0 }
+                    // The action row now starts
+                    // QR_ACTIONS_TOP_SPACE lower (below the
+                    // wrapped text); at the default width one
+                    // row still ends well inside 138, and the
+                    // card only grows past it if the buttons
+                    // wrap to extra rows at a narrow width.
+                    let actions = classified.as_ref().map_or_else(Vec::new, |c| {
+                        context_ui::filtered_actions(c, &cfg.context_disabled_actions)
+                    });
+                    let left_w = (ui.available_width() - 24.0 - 96.0 - 10.0).max(120.0);
+                    let actions_bottom = base_h - 2.0
+                        + QR_ACTIONS_TOP_SPACE
+                        + context_ui::action_buttons_height(ui, &actions, left_w)
+                        + 12.0; // bottom pad (+ spacing slack)
+                    actions_bottom.max(138.0) + if has_message { 22.0 } else { 0.0 }
                 } else if expanded {
                     let actions = classified.as_ref().map_or_else(Vec::new, |c| {
                         context_ui::filtered_actions(c, &cfg.context_disabled_actions)
@@ -656,6 +678,10 @@ pub fn ui(
                                 let left_w = (area.width() - panel_w - 10.0).max(120.0);
                                 let actions =
                                     context_ui::filtered_actions(c, &cfg.context_disabled_actions);
+                                // Breathe below the wrapped
+                                // two-line preview (see
+                                // QR_ACTIONS_TOP_SPACE).
+                                area_ui.add_space(QR_ACTIONS_TOP_SPACE);
                                 area_ui.allocate_ui_with_layout(
                                     egui::vec2(left_w, 0.0),
                                     egui::Layout::top_down(egui::Align::Min),
@@ -853,13 +879,25 @@ pub fn ui(
                 page.message = Some((id, "Copied".to_string(), false));
             }
             Ok(context_ui::ExecResult::ShowQr(payload)) => {
-                match crate::context::qr::qr_matrix(&payload) {
-                    Ok(matrix) => {
-                        page.qr = Some((id, payload, matrix));
-                        page.message = None;
-                    }
-                    Err(_) => {
-                        page.message = Some((id, "Too long for a QR code".to_string(), true));
+                // QR code button toggles: pressing it again
+                // while this entry's QR is open closes it
+                // (the panel X still closes too).
+                if page
+                    .qr
+                    .as_ref()
+                    .is_some_and(|(qid, qpayload, _)| qid == &id && qpayload == &payload)
+                {
+                    page.qr = None;
+                    page.message = None;
+                } else {
+                    match crate::context::qr::qr_matrix(&payload) {
+                        Ok(matrix) => {
+                            page.qr = Some((id, payload, matrix));
+                            page.message = None;
+                        }
+                        Err(_) => {
+                            page.message = Some((id, "Too long for a QR code".to_string(), true));
+                        }
                     }
                 }
             }

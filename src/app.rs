@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::icons;
-use crate::pages::{self, timer::TimerState, water::WaterState, Page};
+use crate::pages::{self, timer::TimerState, Page};
 use crate::state::*;
 use crate::theme;
 use crate::win;
@@ -93,7 +93,6 @@ pub struct NotchApp {
     /// Insertion order for the bounded notification-icon
     /// cache (audit P-1: was unbounded per app name).
     notif_icon_order: VecDeque<String>,
-    water: WaterState,
     timer: TimerState,
     shelf: pages::shelf::ShelfState,
     clip: ClipState,
@@ -396,7 +395,6 @@ impl NotchApp {
         let (tray_tx, tray_rx) = channel();
         win::spawn_tray(tray_tx);
         let tray_rx = wake_on("tray", tray_rx, ctx, 32, |_| None::<()>);
-        let water = WaterState::new(&cfg);
         let timer = TimerState::new(&cfg);
         Self {
             cfg,
@@ -442,7 +440,6 @@ impl NotchApp {
             tray_rx,
             notif_icon_tex: HashMap::new(),
             notif_icon_order: VecDeque::new(),
-            water,
             timer,
             shelf: pages::shelf::ShelfState::default(),
             clip: ClipState::default(),
@@ -539,7 +536,6 @@ impl NotchApp {
                 Page::Devices => self.cfg.show_devices,
                 Page::Pen => self.cfg.show_pen,
                 Page::Timer => self.cfg.show_timer,
-                Page::Water => self.cfg.show_water,
                 Page::Shortcuts => self.cfg.show_shortcuts,
                 Page::Shelf => self.cfg.show_shelf,
                 Page::Clipboard => self.cfg.show_clipboard,
@@ -651,7 +647,6 @@ impl NotchApp {
             Peek::Notification { .. } => self.cfg.show_notifications,
             Peek::Volume { .. } => self.cfg.show_music,
             Peek::Battery { .. } => self.cfg.show_devices && self.cfg.battery_peek,
-            Peek::Water => self.cfg.show_water && self.cfg.water_enabled,
             Peek::Timer { .. } => self.cfg.show_timer,
             Peek::Note { .. } => self.cfg.show_notes,
             Peek::Brightness { .. } | Peek::Text { .. } => true,
@@ -1159,17 +1154,6 @@ impl NotchApp {
         for ev in context_events {
             self.handle_context_event(ev);
         }
-        if self.cfg.show_water && self.cfg.water_enabled {
-            if Instant::now() >= self.water.next_due && !matches!(self.peek, Some((Peek::Water, _)))
-            {
-                self.set_peek(Peek::Water, 60.0);
-            }
-        } else {
-            // Page/reminder off: keep pushing the due time out
-            // so re-enabling starts a fresh interval instead of
-            // an instant reminder.
-            self.water.reset(&self.cfg);
-        }
     }
 
     /// Hover = global cursor over the current pill rect (points,
@@ -1381,7 +1365,7 @@ impl eframe::App for NotchApp {
         // cycle every page 1.4s so windows-latest screenshots
         // show real pages; exit after one full cycle.
         if self.smoke_start.is_some() {
-            // All 13 pages regardless of saved config, 4s dwell
+            // All 12 pages regardless of saved config, 4s dwell
             // each. After 1s (springs settled) write a marker
             // file; CI waits for it, screenshots, no timing race.
             // Hover-collapse below is overridden for smoke.
@@ -1769,9 +1753,6 @@ impl eframe::App for NotchApp {
         }
         if let Some((_, until)) = &self.peek {
             if Instant::now() >= *until {
-                if matches!(self.peek, Some((Peek::Water, _))) {
-                    self.water.snooze(5);
-                }
                 self.peek = None;
             }
         }
@@ -2262,16 +2243,6 @@ impl eframe::App for NotchApp {
             if let Some(left) = self.timer.remaining() {
                 consider(now + left);
             }
-        }
-        // Not while hidden: the peek is suppressed then, so
-        // next_due stays in the past and would pin repaint
-        // at the deadline floor. Unhiding wakes via tray.
-        if self.cfg.show_water
-            && self.cfg.water_enabled
-            && !self.hidden
-            && !matches!(self.peek, Some((Peek::Water, _)))
-        {
-            consider(self.water.next_due);
         }
         // Cursor near the pill (or the top reveal strip):
         // keep the old 50ms hover polling, but only then.
@@ -2899,44 +2870,6 @@ impl NotchApp {
                     }
                 });
             }
-            Peek::Water => {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(((ui.available_width() - 252.0) / 2.0).max(0.0));
-                    icons::ui_icon(ui, icons::DROP, 22.0, accent);
-                    theme::label(
-                        ui,
-                        egui::RichText::new("Drink water".to_string())
-                            .size(17.0)
-                            .strong()
-                            .color(theme::text()),
-                    );
-                    ui.add_space(8.0);
-                    if theme::pointer(
-                        ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("Drink".to_string())
-                                    .color(egui::Color32::BLACK)
-                                    .strong(),
-                            )
-                            .fill(accent)
-                            .corner_radius(theme::RADIUS_MEDIUM),
-                        ),
-                    )
-                    .clicked()
-                    {
-                        self.water.reset(&self.cfg);
-                        self.peek = None;
-                    }
-                    if theme::pointer(
-                        ui.add(egui::Button::new("Snooze 5m").corner_radius(theme::RADIUS_MEDIUM)),
-                    )
-                    .clicked()
-                    {
-                        self.water.snooze(5);
-                        self.peek = None;
-                    }
-                });
-            }
         }
     }
 
@@ -2988,11 +2921,6 @@ impl NotchApp {
             Page::Pen => pages::pen::page_ui(&mut content, accent),
             Page::Timer => {
                 if pages::timer::ui(&mut content, &mut self.cfg, &mut self.timer, accent) {
-                    self.cfg.save();
-                }
-            }
-            Page::Water => {
-                if pages::water::ui(&mut content, &mut self.cfg, &mut self.water, accent) {
                     self.cfg.save();
                 }
             }

@@ -12,7 +12,7 @@
   whole desktop workspace and bring it back later, turn your screen
   into a teaching whiteboard, and keep music, notifications,
   clipboard history, notes, a camera, and more one hover away —
-  13 pages in all.
+  12 pages in all.
 </p>
 
 <p align="center">
@@ -154,7 +154,6 @@ for teaching and presenting over whatever is already open:
 - **Timer** — countdown timer, Pomodoro (25/5 and 50/10), and
   a stopwatch with laps; the collapsed pill shows the
   remaining time.
-- **Water** — a gentle drink-water reminder with snooze.
 - **HUD peeks** — volume, brightness, Caps/Num Lock, keyboard
   language, charger and low-battery, and microphone-in-use
   indicators slide down from the notch.
@@ -381,8 +380,8 @@ both zips.
   (spring), `peeks` (peek/HUD types and gating), `pill`
   (outline/shoulder drawing).
 - `src/pages/` — one file per page: music, notifications,
-  devices, pen, timer, water, shortcuts (Apps), shelf,
-  clipboard, notes, camera, capsule, settings (13 pages).
+  devices, pen, timer, shortcuts (Apps), shelf,
+  clipboard, notes, camera, capsule, settings (12 pages).
 - `src/state.rs`, `src/config.rs`, `src/theme.rs` — shared
   state/pure logic, settings and local stores, the three
   styles/design tokens.

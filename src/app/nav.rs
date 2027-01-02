@@ -82,7 +82,7 @@ pub(crate) struct NavLayout {
 /// width = panel width - 2*PAD, so 324..=524 for the
 /// 360..=560 panel range), for any active page/label.
 ///
-/// The old fixed arithmetic overflowed: 13 pages with
+/// The old fixed arithmetic overflowed: 12 pages with
 /// "Notifications" active need more than the 404px content
 /// width at the default size, and even "Music" overflowed
 /// at 360px. Shrink order here: inactive pills 24 -> 23,
@@ -90,7 +90,7 @@ pub(crate) struct NavLayout {
 /// inactive -> 22 -> 21.5, then drop the active label
 /// (icon-only active pill, still accent-filled + named for
 /// screen readers). At 440px the label survives for every
-/// page; at 360px with all 13 pages it drops.
+/// page; at 360px with all 12 pages it drops.
 pub(crate) fn nav_layout(available: f32, label_widths: &[f32], active: usize) -> NavLayout {
     let n = label_widths.len();
     if n == 0 {
@@ -322,14 +322,13 @@ pub(crate) fn nav_row(
 mod nav_tests {
     use super::*;
 
-    const ALL_PAGES: [Page; 13] = [
+    const ALL_PAGES: [Page; 12] = [
         Page::Music,
         Page::Notifications,
         Page::Capsule,
         Page::Devices,
         Page::Pen,
         Page::Timer,
-        Page::Water,
         Page::Shortcuts,
         Page::Shelf,
         Page::Clipboard,
@@ -340,18 +339,18 @@ mod nav_tests {
     /// Approximate 12.5px label widths (Segoe UI); the solver
     /// must fit for ANY widths, so tests also use exaggerated
     /// ones. Notifications is the widest real label.
-    const LABEL_W: [f32; 13] = [
-        34.0, 82.0, 48.0, 46.0, 22.0, 34.0, 36.0, 30.0, 32.0, 58.0, 34.0, 46.0, 48.0,
+    const LABEL_W: [f32; 12] = [
+        34.0, 82.0, 48.0, 46.0, 22.0, 34.0, 30.0, 32.0, 58.0, 34.0, 46.0, 48.0,
     ];
 
     /// Audit H12: nav fits every panel width 360..=560 with
     /// every page active (content width = panel - 2*PAD).
     #[test]
     fn nav_layout_fits_all_widths_and_active_pages() {
-        for label_widths in [LABEL_W, [120.0; 13]] {
+        for label_widths in [LABEL_W, [120.0; 12]] {
             for panel_w in (360..=560).step_by(7) {
                 let available = panel_w as f32 - 2.0 * theme::PAD;
-                for active in 0..13 {
+                for active in 0..12 {
                     let layout = nav_layout(available, &label_widths, active);
                     let total: f32 = layout.widths.iter().sum::<f32>()
                         + layout.spacing * (layout.widths.len() as f32 - 1.0);
@@ -359,7 +358,7 @@ mod nav_tests {
                         total <= available + 0.01,
                         "panel {panel_w} active {active}: nav {total:.1} > {available:.1}"
                     );
-                    assert_eq!(layout.widths.len(), 13);
+                    assert_eq!(layout.widths.len(), 12);
                     if layout.show_label {
                         assert!(
                             layout.widths[active] >= 39.0 + label_widths[active] - 0.01,
@@ -374,7 +373,7 @@ mod nav_tests {
     #[test]
     fn nav_layout_label_kept_at_default_dropped_at_min() {
         // Default 440 panel (404 content): even Notifications
-        // keeps its label with all 13 pages, inactive pills
+        // keeps its label with all 12 pages, inactive pills
         // shrink to the 21.5 floor.
         let layout = nav_layout(404.0, &LABEL_W, 1);
         assert!(layout.show_label);
@@ -433,8 +432,8 @@ mod nav_tests {
         };
         assert_eq!(nav_key_action(egui::Key::ArrowRight, ctrl), None);
         // Wrap both ends; number past visible pages ignored.
-        assert_eq!(nav_target_index(NavAction::Next, Some(12), 13), Some(0));
-        assert_eq!(nav_target_index(NavAction::Prev, Some(0), 13), Some(12));
+        assert_eq!(nav_target_index(NavAction::Next, Some(11), 12), Some(0));
+        assert_eq!(nav_target_index(NavAction::Prev, Some(0), 12), Some(11));
         assert_eq!(nav_target_index(NavAction::Index(9), Some(0), 6), None);
         assert_eq!(nav_target_index(NavAction::Next, None, 0), None);
     }

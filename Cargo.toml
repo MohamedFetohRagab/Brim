@@ -1,6 +1,6 @@
 [package]
 name = "brim"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 autobins = false
 description = "A customizable Windows notch: music, notifications, devices, pen, shelf, shortcuts, timer and more, in one small pill at the top of the screen."

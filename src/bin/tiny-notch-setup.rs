@@ -377,7 +377,7 @@ impl eframe::App for SetupApp {
                             feature_row(ui, "Music", "Control whatever is playing — YouTube, Spotify, any app — with cover art, seek bar and animated beats.");
                             feature_row(ui, "Notifications", "Windows notifications with real app icons; click one to open its app, dismiss syncs with Action Center.");
                             feature_row(ui, "Devices, Pen, Shelf, Apps", "Bluetooth battery levels, draw on your screen, a drag-and-drop file shelf, and one-click program shortcuts.");
-                            feature_row(ui, "Timer, Water, HUDs", "Pomodoro and stopwatch, drink-water reminders, volume / brightness / caps-lock popups.");
+                            feature_row(ui, "Timer, HUDs", "Pomodoro and stopwatch, volume / brightness / caps-lock popups.");
                             feature_row(ui, "Yours to customize", "Six styles, accent colors, your own idle GIF, choose which pages show and how big the notch is.");
                         }
                         Step::Options => {

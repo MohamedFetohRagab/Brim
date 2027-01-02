@@ -3,6 +3,15 @@
 All notable changes to Brim. Versions were built and tested
 iteratively on a real Windows machine.
 
+## 1.1.2 — 2027-01-02
+
+- Smart Clipboard: action buttons are centered with the icon
+  next to the label; comfortable spacing under the wrapped
+  link while QR is open; pressing QR code again closes it.
+- Water page and water reminder removed.
+- Notes: title and body inputs have equal top/bottom padding
+  with the text vertically centered.
+
 ## 1.1.1 — 2027-01-02
 
 - Smart Clipboard: QR opens inside the same card on the right

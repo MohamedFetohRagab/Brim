@@ -10,7 +10,6 @@ pub mod settings;
 pub mod shelf;
 pub mod shortcuts;
 pub mod timer;
-pub mod water;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -19,7 +18,6 @@ pub enum Page {
     Devices,
     Pen,
     Timer,
-    Water,
     Shortcuts,
     Shelf,
     Clipboard,
@@ -33,14 +31,13 @@ impl Page {
     /// Default nav order (Settings is always fixed last and
     /// is not part of the reorderable list). Capsule is
     /// third by default (user request, 1 Jan 2027).
-    pub const DEFAULT_ORDER: [Page; 12] = [
+    pub const DEFAULT_ORDER: [Page; 11] = [
         Page::Music,
         Page::Notifications,
         Page::Capsule,
         Page::Devices,
         Page::Pen,
         Page::Timer,
-        Page::Water,
         Page::Shortcuts,
         Page::Shelf,
         Page::Clipboard,
@@ -56,7 +53,6 @@ impl Page {
             Page::Devices => "devices",
             Page::Pen => "pen",
             Page::Timer => "timer",
-            Page::Water => "water",
             Page::Shortcuts => "shortcuts",
             Page::Shelf => "shelf",
             Page::Clipboard => "clipboard",
@@ -107,7 +103,6 @@ impl Page {
             Page::Devices => "Devices",
             Page::Pen => "Pen",
             Page::Timer => "Timer",
-            Page::Water => "Water",
             Page::Shortcuts => "Apps",
             Page::Shelf => "Shelf",
             Page::Clipboard => "Clipboard",
@@ -124,7 +119,6 @@ impl Page {
             Page::Devices => crate::icons::HEADPHONE,
             Page::Pen => crate::icons::PEN,
             Page::Timer => crate::icons::TIMER,
-            Page::Water => crate::icons::DROP,
             Page::Shortcuts => crate::icons::GRID,
             Page::Shelf => crate::icons::SAFE,
             Page::Clipboard => crate::icons::CLIPBOARD,
@@ -166,12 +160,12 @@ mod tests {
 
     #[test]
     fn normalized_order_dedupes_drops_unknown_and_appends_missing() {
-        let ids: Vec<String> = ["notes", "bogus", "notes", "settings", "music"]
+        let ids: Vec<String> = ["notes", "bogus", "water", "notes", "settings", "music"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let order = Page::normalized_order(&ids);
-        assert_eq!(order.len(), 12);
+        assert_eq!(order.len(), 11);
         assert_eq!(order[0], Page::Notes);
         assert_eq!(order[1], Page::Music);
         assert!(!order.contains(&Page::Settings));

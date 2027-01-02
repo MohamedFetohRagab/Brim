@@ -757,7 +757,6 @@ pub fn ui(
 /// Settings label for a page (nav labels differ for two).
 fn page_settings_label(page: Page) -> &'static str {
     match page {
-        Page::Water => "Water reminder",
         Page::Shortcuts => "Shortcuts",
         other => other.label(),
     }
@@ -770,7 +769,6 @@ fn page_show_flag(cfg: &mut Config, page: Page) -> &mut bool {
         Page::Devices => &mut cfg.show_devices,
         Page::Pen => &mut cfg.show_pen,
         Page::Timer => &mut cfg.show_timer,
-        Page::Water => &mut cfg.show_water,
         Page::Shortcuts => &mut cfg.show_shortcuts,
         Page::Shelf => &mut cfg.show_shelf,
         Page::Clipboard => &mut cfg.show_clipboard,

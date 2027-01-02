@@ -23,7 +23,6 @@ pub(super) enum Peek {
         charging: bool,
         low: bool,
     },
-    Water,
     /// Timer/pomodoro finished. Own variant (not Text) so a
     /// disabled Timer page can gate it (27 Dec).
     Timer {

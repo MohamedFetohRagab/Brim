@@ -25,8 +25,8 @@ pill. The three styles (Dark, Tinted, Light) are palettes in
 without a window-architecture change.
 
 There are 12 pages: Music, Notifications, Devices, Pen,
-Timer, Water, Apps (shortcuts), Shelf, Clipboard, Notes,
-Camera, and Settings. Every page except Settings can be
+Timer, Apps (shortcuts), Shelf, Clipboard, Notes,
+Camera, Capsule, and Settings. Every page except Settings can be
 disabled in Settings, and a disabled page is fully off — its
 peeks, reminders, and workers stop too.
 

@@ -8,7 +8,6 @@ pub struct Config {
     pub show_notifications: bool,
     pub show_devices: bool,
     pub show_pen: bool,
-    pub show_water: bool,
     pub show_timer: bool,
     pub show_shortcuts: bool,
     pub show_shelf: bool,
@@ -97,8 +96,6 @@ pub struct Config {
     /// Seconds a new-notification peek stays visible. Default 1.0 (v9;
     /// v8 default 0.5 was too short to read).
     pub notification_peek_secs: f32,
-    pub water_enabled: bool,
-    pub water_interval_minutes: u32,
     pub start_with_windows: bool,
     pub mascot_idle_secs: u64,
     pub battery_peek: bool,
@@ -238,7 +235,6 @@ impl Default for Config {
             show_notifications: true,
             show_devices: true,
             show_pen: true,
-            show_water: true,
             show_timer: true,
             show_shortcuts: true,
             show_shelf: true,
@@ -273,8 +269,6 @@ impl Default for Config {
             expanded_width: crate::theme::EXPANDED_W,
             expanded_height: crate::theme::EXPANDED_H,
             notification_peek_secs: 1.0,
-            water_enabled: true,
-            water_interval_minutes: 30,
             start_with_windows: false,
             mascot_idle_secs: 90,
             battery_peek: true,
@@ -556,7 +550,6 @@ impl Config {
         self.expanded_width = self.expanded_width.clamp(360.0, 560.0);
         self.expanded_height = self.expanded_height.clamp(200.0, 400.0);
         self.notification_peek_secs = self.notification_peek_secs.clamp(0.5, 5.0);
-        self.water_interval_minutes = self.water_interval_minutes.clamp(5, 180);
         self.auto_hide_delay_secs = self.auto_hide_delay_secs.clamp(2.0, 30.0);
         self.timer_minutes = self.timer_minutes.clamp(1, 480);
         self.pomodoro_preset = self.pomodoro_preset.min(1);
@@ -982,7 +975,7 @@ mod tests {
         // Existing config without the field: Capsule third.
         let old: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(old.page_order[2], "capsule");
-        assert_eq!(old.page_order.len(), 12);
+        assert_eq!(old.page_order.len(), 11);
         // Custom order persists through save/load JSON.
         let mut cfg = Config::default();
         crate::pages::move_in_order(&mut cfg.page_order, "notes", 0);
@@ -1003,10 +996,27 @@ mod tests {
             ..Default::default()
         };
         cfg.clamp();
-        assert_eq!(cfg.page_order.len(), 12);
+        assert_eq!(cfg.page_order.len(), 11);
         assert_eq!(cfg.page_order[0], "camera");
         assert_eq!(cfg.page_order[1], "music");
         assert!(!cfg.page_order.iter().any(|id| id == "settings"));
+    }
+    #[test]
+    fn legacy_config_with_removed_fields_loads() {
+        // Pre-removal configs carry show_water / water_enabled /
+        // water_interval_minutes and "water" in page_order. No
+        // deny_unknown_fields, so serde ignores the fields, and
+        // clamp's normalization drops the unknown page id.
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"show_water":false,"water_enabled":true,"water_interval_minutes":45,
+                "page_order":["music","water","notes"]}"#,
+        )
+        .unwrap();
+        cfg.clamp();
+        assert_eq!(cfg.page_order.len(), 11);
+        assert!(!cfg.page_order.iter().any(|id| id == "water"));
+        assert_eq!(cfg.page_order[0], "music");
+        assert_eq!(cfg.page_order[1], "notes");
     }
     #[test]
     fn pen_state_defaults_and_roundtrip() {

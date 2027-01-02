@@ -322,7 +322,7 @@ pub fn focus_ring(
 }
 
 /// Themed slider (accent rail/handle, no value box) so Settings
-/// and Water sliders match instead of using egui defaults.
+/// sliders match instead of using egui defaults.
 /// Style changes are scoped and restored.
 pub fn slider<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,
@@ -1136,7 +1136,7 @@ mod tests {
                     let _ = button(ui, "Save", Btn::Primary, accent, 0.0);
                     let _ = button_selected(ui, "Tab", Btn::Secondary, accent, 0.0, true);
                     let _ = chip(ui, "5m", true, accent);
-                    let _ = toggle_named(ui, &mut on, accent, "Water reminders");
+                    let _ = toggle_named(ui, &mut on, accent, "Reminders");
                     let _ = slider_named(ui, &mut level, 0.0..=1.0, accent, "Volume");
                     let _ = input(ui, &mut input_text, "Title", 200.0, 1, accent);
                     let _ = segmented(ui, &["Dark", "Tinted", "Light"], 0, accent);

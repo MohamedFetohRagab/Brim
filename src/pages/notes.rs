@@ -445,7 +445,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// Editor INSIDE the notes page at the NORMAL notch size
-/// (440x268 default -> 404x178 content; never enlarges).
+/// (440x256 default -> 404x184 content; never enlarges).
 /// Left: modern inputs + preset chips + actions.
 /// Right picker, two steps in the SAME place: pick a day on
 /// the calendar -> calendar closes -> time picker appears
@@ -456,6 +456,121 @@ fn editor_panels(available_width: f32) -> (f32, f32, f32) {
     let gap = 10.0;
     let panel_w = ((available_width - gap) / 2.0).max(0.0);
     (panel_w, panel_w, gap)
+}
+
+/// Add-note input heights. Sized from the text row itself
+/// (see `note_input`), not squeezed under it: the old
+/// 25/26px boxes held a ~15-18px row plus double padding
+/// (theme shrink + TextEdit's own margin), so the
+/// placeholder sat low with almost no bottom padding, and
+/// the 2-row body overflowed its box entirely.
+const TITLE_INPUT_H: f32 = 29.0;
+const BODY_INPUT_H: f32 = 40.0;
+
+/// Notes editor input with the text block vertically
+/// centred: equal top/bottom padding for however many
+/// rows are actually present (placeholder / one line
+/// centred in the body box; two lines centred as a block).
+/// The padding is derived from the live font's row height,
+/// so it stays centred with Segoe UI on Windows and with
+/// egui's bundled font elsewhere. Local to Notes on
+/// purpose — the shared theme input keeps its geometry
+/// for the other pages.
+fn note_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    rows: usize,
+    accent: egui::Color32,
+    height: f32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let row_h = ui.fonts(|f| f.row_height(&font));
+    // Rows actually present, capped at the box capacity.
+    // A long body is certainly full; skip laying it out
+    // twice just to learn that.
+    let present_rows = if rows <= 1 {
+        1
+    } else if value.len() > 2000 {
+        rows
+    } else {
+        let job =
+            egui::text::LayoutJob::simple(value.clone(), font.clone(), theme::text(), width - 20.0);
+        ui.fonts(|f| f.layout_job(job)).rows.len().clamp(1, rows)
+    };
+    // One padding value for both sides: text top sits
+    // pad_y below the box top and the present-rows block
+    // ends the same distance above the box bottom
+    // (within the 1px of egui's integer margin).
+    let pad_y = ((height - present_rows as f32 * row_h) / 2.0)
+        .round()
+        .clamp(2.0, 16.0) as i8;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 9.0, theme::card());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    {
+        let v = &mut child.style_mut().visuals;
+        v.extreme_bg_color = egui::Color32::TRANSPARENT;
+        v.selection.bg_fill = accent.gamma_multiply(0.45);
+        v.text_cursor.stroke = egui::Stroke::new(1.5_f32, accent);
+    }
+    let edit = if rows <= 1 {
+        egui::TextEdit::singleline(value)
+    } else {
+        egui::TextEdit::multiline(value).desired_rows(rows)
+    };
+    let resp = child.add_sized(
+        rect.size(),
+        edit.hint_text(
+            egui::RichText::new(hint)
+                .size(13.0)
+                .color(theme::text_faint()),
+        )
+        .font(font)
+        .text_color(theme::text())
+        .frame(false)
+        .margin(egui::Margin::symmetric(10, pad_y))
+        .desired_width(width - 20.0),
+    );
+    let focused = resp.has_focus();
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    ui.painter().rect_stroke(
+        rect,
+        9.0,
+        egui::Stroke::new(
+            if focused { 1.5_f32 } else { 1.0_f32 },
+            if focused {
+                accent
+            } else if hovered {
+                accent.gamma_multiply(0.55)
+            } else {
+                theme::border()
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if focused {
+        ui.painter().rect_stroke(
+            rect.expand(2.5),
+            11.5,
+            egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.45)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let enabled = ui.is_enabled();
+    let name = hint.to_owned();
+    let current = value.clone();
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, name.clone());
+        info.current_text_value = Some(current.clone());
+        info
+    });
+    resp
 }
 
 fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color32) {
@@ -489,10 +604,20 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
             .fill(theme::card())
             .stroke(egui::Stroke::new(1.0_f32, theme::border()))
             .corner_radius(14.0)
-            .inner_margin(egui::Margin::symmetric(7, 6))
+            .inner_margin(egui::Margin::symmetric(7, 5))
             .show(&mut left_ui, |ui| {
                 ui.set_width(inner_w);
-                ui.set_height(panel_h - 12.0);
+                ui.set_height(panel_h - 10.0);
+                // Compact rows so the taller, vertically
+                // centred inputs below still end exactly at
+                // the panel bottom (default 404x184 content:
+                // Save/Cancel bottom = frame inner bottom).
+                // Labels only in here besides exact-size
+                // custom controls, so dropping egui's label
+                // padding/min-height cannot shrink a control.
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().button_padding.y = 0.0;
+                ui.spacing_mut().interact_size.y = 0.0;
                 ui.horizontal(|ui| {
                     theme::label(
                         ui,
@@ -511,7 +636,7 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                             accent,
                             0.0,
                             editor.pinned,
-                            22.0,
+                            20.0,
                         ) {
                             editor.pinned = !editor.pinned;
                         }
@@ -522,7 +647,7 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                                 theme::Btn::Destructive,
                                 accent,
                                 0.0,
-                                22.0,
+                                20.0,
                             )
                         {
                             delete = true;
@@ -530,21 +655,28 @@ fn editor_inline(ui: &mut egui::Ui, state: &mut NotesState, accent: egui::Color3
                     });
                 });
                 ui.add_space(2.0);
-                let title_resp =
-                    theme::input_h(ui, &mut editor.title, "Title", inner_w, 1, accent, 25.0);
+                let title_resp = note_input(
+                    ui,
+                    &mut editor.title,
+                    "Title",
+                    inner_w,
+                    1,
+                    accent,
+                    TITLE_INPUT_H,
+                );
                 if editor.focus_title {
                     title_resp.request_focus();
                     editor.focus_title = false;
                 }
-                ui.add_space(2.0);
-                theme::input_h(
+                ui.add_space(4.0);
+                note_input(
                     ui,
                     &mut editor.body,
                     "Write your note…",
                     inner_w,
                     2,
                     accent,
-                    26.0,
+                    BODY_INPUT_H,
                 );
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
@@ -1111,8 +1243,11 @@ mod tests {
     /// horizontal_top inherited left-to-right layout, so
     /// title/body/chips/Save/calendar rendered hundreds
     /// of px right of the notch. Every text must land
-    /// inside the 404x178 content rect, and the key
-    /// controls must exist.
+    /// inside the exact default content rect (440x256
+    /// notch -> 404x184), the key controls must exist,
+    /// and both input placeholders must sit vertically
+    /// centred in their boxes (equal top/bottom padding;
+    /// 2 Jan 2027 user report: text sat too low).
     #[test]
     fn editor_components_inside_notch() {
         let ctx = egui::Context::default();
@@ -1124,13 +1259,14 @@ mod tests {
             sorted_key: 0,
         };
         state.open_new(&cfg);
-        let mut texts: Vec<(egui::Pos2, String)> = Vec::new();
+        let mut texts: Vec<(egui::Pos2, egui::Vec2, String)> = Vec::new();
+        let mut rects: Vec<egui::Rect> = Vec::new();
         for _ in 0..3 {
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(404.0, 178.0),
+                        egui::vec2(404.0, 184.0),
                     )),
                     ..Default::default()
                 },
@@ -1138,7 +1274,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            ui.set_max_size(egui::vec2(404.0, 178.0));
+                            ui.set_max_size(egui::vec2(404.0, 184.0));
                             super::ui(ui, &mut state, &cfg, egui::Color32::from_rgb(59, 130, 246));
                         });
                 },
@@ -1147,21 +1283,53 @@ mod tests {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_string())),
+                    egui::Shape::Text(t) => {
+                        Some((t.pos, t.galley.size(), t.galley.text().to_string()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            rects = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) => Some(r.rect),
                     _ => None,
                 })
                 .collect();
         }
-        for (pos, text) in &texts {
+        for (pos, _, text) in &texts {
             assert!(
-                pos.x >= -1.0 && pos.x <= 404.0 && pos.y >= -1.0 && pos.y <= 178.0,
+                pos.x >= -1.0 && pos.x <= 404.0 && pos.y >= -1.0 && pos.y <= 184.0,
                 "text {text:?} outside notch at {pos:?}"
             );
         }
-        for want in ["New note", "Title", "Save note", "Cancel"] {
+        for want in [
+            "New note",
+            "Title",
+            "Write your note…",
+            "Save note",
+            "Cancel",
+        ] {
             assert!(
-                texts.iter().any(|(_, t)| t == want),
+                texts.iter().any(|(_, _, t)| t == want),
                 "missing {want:?} in {texts:?}"
+            );
+        }
+        // Input boxes are the 183-wide rects at the input
+        // heights; each placeholder's top padding must
+        // match its bottom padding (centred, not low).
+        for (hint, height) in [("Title", TITLE_INPUT_H), ("Write your note…", BODY_INPUT_H)] {
+            let (pos, size, _) = texts.iter().find(|(_, _, t)| t == hint).unwrap();
+            let rect = rects
+                .iter()
+                .find(|r| (r.width() - 183.0).abs() < 0.5 && (r.height() - height).abs() < 0.5)
+                .unwrap_or_else(|| panic!("no {height}px input rect for {hint:?} in {rects:?}"));
+            let pad_top = pos.y - rect.min.y;
+            let pad_bottom = rect.max.y - (pos.y + size.y);
+            assert!(
+                pad_top > 2.0 && (pad_top - pad_bottom).abs() <= 1.5,
+                "{hint:?} not centred in {rect:?}: pad_top {pad_top}, pad_bottom {pad_bottom}"
             );
         }
     }

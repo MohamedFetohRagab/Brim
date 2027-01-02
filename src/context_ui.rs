@@ -117,6 +117,58 @@ pub fn notch_actions(classified: &Classified, disabled: &[String]) -> Vec<Contex
         .collect()
 }
 
+/// Icon+label geometry for action buttons. The icon and
+/// label are ONE group, centred as a unit in the button
+/// (2 Jan 2027 user screenshot: the icon sat far left and
+/// the label off-centre because drawing started at a fixed
+/// 12px left inset while the width formula reserved only
+/// 6px on the right). Widths below reserve exactly
+/// group + equal side padding, and `draw_icon_label`
+/// re-centres from the measured label, so the group stays
+/// centred even while the press-shrink animates. Totals
+/// are unchanged from before (38px over the label with an
+/// icon), so Open/Copy/QR code still fit one row beside
+/// the QR panel.
+const ACTION_ICON: f32 = 14.0;
+const ACTION_ICON_GAP: f32 = 5.0;
+const ACTION_PAD: f32 = 19.0; // both sides together (9.5 each)
+const COMPACT_ICON: f32 = 13.0;
+const COMPACT_ICON_GAP: f32 = 5.0;
+const COMPACT_PAD: f32 = 20.0; // both sides together (10 each)
+
+/// Draw `icon` (if any) close to `label`, the pair centred
+/// horizontally and vertically inside `rect`.
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_label(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    icon: Option<Icon>,
+    icon_size: f32,
+    gap: f32,
+    label: &str,
+    font: egui::FontId,
+    fg: egui::Color32,
+) {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let icon_w = if icon.is_some() { icon_size + gap } else { 0.0 };
+    let group_w = icon_w + galley.size().x;
+    let start_x = rect.center().x - group_w / 2.0;
+    if let Some(icon) = icon {
+        icons::draw(
+            ui.painter(),
+            egui::pos2(start_x + icon_size / 2.0, rect.center().y),
+            icon,
+            icon_size,
+            fg,
+        );
+    }
+    ui.painter().galley(
+        egui::pos2(start_x + icon_w, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+}
+
 /// Compact single-row action buttons sized to live inside
 /// the collapsed pill (22px tall, no wrapping).
 fn compact_button_width(ui: &egui::Ui, action: &ContextAction) -> f32 {
@@ -131,11 +183,11 @@ fn compact_button_width(ui: &egui::Ui, action: &ContextAction) -> f32 {
         .size()
         .x;
     let icon_w = if action_icon(action.icon).is_some() {
-        18.0
+        COMPACT_ICON + COMPACT_ICON_GAP
     } else {
         0.0
     };
-    text_w + icon_w + 20.0
+    text_w + icon_w + COMPACT_PAD
 }
 
 pub fn notch_action_buttons(
@@ -174,7 +226,6 @@ fn compact_action_button(
     let label = short_label(action);
     let font = egui::FontId::proportional(12.0);
     let icon = action_icon(action.icon);
-    let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
     let w = compact_button_width(ui, action);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::click());
     let resp = theme::pointer(resp).on_hover_text(action.label);
@@ -200,24 +251,7 @@ fn compact_action_button(
             egui::StrokeKind::Inside,
         );
     }
-    let mut x = r.min.x + 10.0;
-    if let Some(icon) = icon {
-        icons::draw(
-            ui.painter(),
-            egui::pos2(x + 6.0, r.center().y),
-            icon,
-            13.0,
-            fg,
-        );
-        x += icon_w;
-    }
-    ui.painter().text(
-        egui::pos2(x, r.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        font,
-        fg,
-    );
+    draw_icon_label(ui, r, icon, COMPACT_ICON, COMPACT_ICON_GAP, label, font, fg);
     theme::focus_ring(ui.painter(), rect, 11.0, &resp, accent);
     let enabled = ui.is_enabled();
     let name = action.label.to_owned();
@@ -384,14 +418,15 @@ fn action_button_width(ui: &egui::Ui, action: &ContextAction) -> f32 {
         .size()
         .x;
     let icon_w = if action_icon(action.icon).is_some() {
-        20.0
+        ACTION_ICON + ACTION_ICON_GAP
     } else {
         0.0
     };
-    // 18px total padding keeps Open/Copy/QR code in one
-    // row beside the QR panel (2 Jan 2027 user feedback:
-    // never stack them in a column).
-    text_w + icon_w + 18.0
+    // Same total as before (label + 38 with an icon) keeps
+    // Open/Copy/QR code in one row beside the QR panel
+    // (2 Jan 2027 user feedback: never stack them in a
+    // column); only the inside distribution changed.
+    text_w + icon_w + if icon_w > 0.0 { ACTION_PAD } else { 18.0 }
 }
 
 /// Height of the wrapped action-button rows at `width`
@@ -423,7 +458,6 @@ fn action_button(
     let label = short_label(action);
     let font = egui::FontId::proportional(12.5);
     let icon = action_icon(action.icon);
-    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
     let w = action_button_width(ui, action);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
     let resp = theme::pointer(resp).on_hover_text(action.label);
@@ -449,24 +483,7 @@ fn action_button(
             egui::StrokeKind::Inside,
         );
     }
-    let mut x = r.min.x + 12.0;
-    if let Some(icon) = icon {
-        icons::draw(
-            ui.painter(),
-            egui::pos2(x + 7.0, r.center().y),
-            icon,
-            14.0,
-            fg,
-        );
-        x += icon_w;
-    }
-    ui.painter().text(
-        egui::pos2(x, r.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        font,
-        fg,
-    );
+    draw_icon_label(ui, r, icon, ACTION_ICON, ACTION_ICON_GAP, label, font, fg);
     theme::focus_ring(ui.painter(), rect, 9.0, &resp, accent);
     let enabled = ui.is_enabled();
     let name = action.label.to_owned();

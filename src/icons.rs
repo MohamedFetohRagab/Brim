@@ -15,7 +15,6 @@ pub const BELL: Icon = data::BELL;
 pub const HEADPHONE: Icon = data::HEADPHONE;
 pub const BLUETOOTH: Icon = data::BLUETOOTH;
 pub const PEN: Icon = data::PEN;
-pub const DROP: Icon = data::DROP;
 pub const SETTINGS: Icon = data::SETTINGS;
 pub const PLAY: Icon = data::PLAY;
 pub const PAUSE: Icon = data::PAUSE;

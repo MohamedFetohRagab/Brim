@@ -58,7 +58,7 @@ mod tests {
     }
 
     #[test]
-    fn water_reminder_joined_and_visual_order() {
+    fn arabic_phrase_joined_and_visual_order() {
         // "اشرب مية" -> visual order presentation forms:
         // ة(final) ي(medial) م(initial) space ب(final) ر(medial) ش(medial) ا(isolated)
         assert_eq!(

@@ -50,8 +50,8 @@ hard gate — please don't add new warnings.
 - `src/app.rs` + `src/app/` (`animation`, `peeks`, `pill`) — the
   notch state, spring animation, peek gating, pill drawing.
 - `src/pages/` — one file per page (12 pages: music,
-  notifications, devices, pen, timer, water, shortcuts, shelf,
-  clipboard, notes, camera, settings). Pure logic belongs in
+  notifications, devices, pen, timer, shortcuts, shelf,
+  clipboard, notes, camera, capsule, settings). Pure logic belongs in
   testable helpers (see `src/state.rs`) with unit tests next
   to it. See `docs/ARCHITECTURE.md`.
 

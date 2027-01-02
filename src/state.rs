@@ -1207,7 +1207,7 @@ pub fn evict_to_cap(
 /// where something visibly moves or is being interacted with:
 /// cursor near the pill (hover intent), music equalizer /
 /// idle mascot beats, expanded pages, and precise deadlines
-/// (peek expiry, hover dwell/leave, timer finish, water due,
+/// (peek expiry, hover dwell/leave, timer finish,
 /// auto-hide) which always win over the baseline.
 pub fn repaint_delay_ms(
     animating: bool,
