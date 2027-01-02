@@ -181,7 +181,7 @@ pub fn ui(
                 theme::label(
                     ui,
                     theme::faint(
-                        "Comma-separated action ids: open, compose, call, sms, copy, copy-markdown, qr, search, reveal.",
+                        "Comma-separated action ids: open, compose, call, sms, copy, qr, search, reveal.",
                     ),
                 );
                 ui.add_space(10.0);

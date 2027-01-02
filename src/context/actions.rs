@@ -287,12 +287,7 @@ mod tests {
     fn url_actions() {
         assert_eq!(
             ids("https://example.com/docs"),
-            ["open", "copy", "qr", "copy-markdown"]
-        );
-        let actions = actions_for(&classify("https://example.com/docs"));
-        assert_eq!(
-            actions[3].execution,
-            ActionExecution::CopyText("[example.com](https://example.com/docs)".into())
+            ["open", "copy", "qr"]
         );
     }
 
