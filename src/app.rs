@@ -765,6 +765,19 @@ impl NotchApp {
                     }
                 }
             }
+            ContextEvent::SelectionCleared => {
+                // Selection cancelled/cleared: actions
+                // disappear immediately, clock returns.
+                // QR view is explicit, keep it until
+                // Back/Close/timeout.
+                if self
+                    .context_card
+                    .as_ref()
+                    .is_some_and(|card| card.qr.is_none())
+                {
+                    self.context_card = None;
+                }
+            }
             ContextEvent::Selection { text, source_app } => {
                 if !self.cfg.contextual_notch_enabled
                     || self.cfg.pause_context_monitoring
@@ -792,6 +805,15 @@ impl NotchApp {
                     &self.cfg.context_disabled_actions,
                 );
                 if actions.is_empty() {
+                    // New selection has no useful action:
+                    // previous actions must not linger.
+                    if self
+                        .context_card
+                        .as_ref()
+                        .is_some_and(|card| card.qr.is_none())
+                    {
+                        self.context_card = None;
+                    }
                     return;
                 }
                 let until = Instant::now() + Duration::from_secs(8);
@@ -2450,14 +2472,19 @@ impl NotchApp {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 context_ui::draw_qr(ui, matrix, 196.0);
+                // Aligned button row: same height, widths sum
+                // to the QR width, centered under it.
                 ui.horizontal(|ui| {
-                    if theme::button(ui, "Save image", theme::Btn::Primary, accent, 0.0) {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let total = 196.0;
+                    ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+                    if theme::button_h(ui, "Save image", theme::Btn::Primary, accent, 92.0, 30.0) {
                         save_qr = true;
                     }
-                    if theme::button(ui, "Back", theme::Btn::Ghost, accent, 0.0) {
+                    if theme::button_h(ui, "Back", theme::Btn::Secondary, accent, 44.0, 30.0) {
                         back = true;
                     }
-                    if theme::button(ui, "Close", theme::Btn::Ghost, accent, 0.0) {
+                    if theme::button_h(ui, "Close", theme::Btn::Secondary, accent, 44.0, 30.0) {
                         dismiss = true;
                     }
                 });
@@ -2481,14 +2508,12 @@ impl NotchApp {
                 let row_h = 22.0;
                 let pad = ((ui.available_height() - row_h) / 2.0).max(0.0);
                 ui.add_space(pad);
-                ui.horizontal(|ui| {
-                    let est = actions.len() as f32 * 86.0;
-                    ui.add_space(((ui.available_width() - est) / 2.0).max(0.0));
-                    clicked = context_ui::notch_action_buttons(ui, &actions, accent);
-                });
+                // Actions replace the clock in the exact
+                // center of the pill; clock returns on
+                // dismiss/timeout (context_card cleared).
+                clicked = context_ui::notch_action_buttons(ui, &actions, accent);
                 if let Some((text, is_error)) = &message {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
+                    ui.vertical_centered(|ui| {
                         theme::label(
                             ui,
                             egui::RichText::new(text.clone())

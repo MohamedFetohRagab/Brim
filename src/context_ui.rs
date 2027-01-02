@@ -120,14 +120,43 @@ pub fn notch_actions(classified: &Classified, disabled: &[String]) -> Vec<Contex
 
 /// Compact single-row action buttons sized to live inside
 /// the collapsed pill (22px tall, no wrapping).
+fn compact_button_width(ui: &egui::Ui, action: &ContextAction) -> f32 {
+    let label = short_label(action);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(12.0),
+            theme::text(),
+        )
+        .size()
+        .x;
+    let icon_w = if action_icon(action.icon).is_some() {
+        18.0
+    } else {
+        0.0
+    };
+    text_w + icon_w + 20.0
+}
+
 pub fn notch_action_buttons(
     ui: &mut egui::Ui,
     actions: &[ContextAction],
     accent: egui::Color32,
 ) -> Option<ContextAction> {
+    // Perfectly centered where the clock normally sits
+    // (user, 2 Jan 2027): measure exact button widths,
+    // never estimate, and offset by half the remainder.
+    let gap = 6.0;
+    let total: f32 = actions
+        .iter()
+        .map(|a| compact_button_width(ui, a))
+        .sum::<f32>()
+        + gap * actions.len().saturating_sub(1) as f32;
     let mut clicked = None;
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
         for (i, action) in actions.iter().enumerate() {
             if compact_action_button(ui, action, accent, i == 0) {
                 clicked = Some(action.clone());
@@ -145,14 +174,9 @@ fn compact_action_button(
 ) -> bool {
     let label = short_label(action);
     let font = egui::FontId::proportional(12.0);
-    let text_w = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), theme::text())
-        .size()
-        .x;
     let icon = action_icon(action.icon);
     let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
-    let w = text_w + icon_w + 20.0;
+    let w = compact_button_width(ui, action);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::click());
     let resp = theme::pointer(resp).on_hover_text(action.label);
     let (hover, press) = theme::interaction(ui, &resp);

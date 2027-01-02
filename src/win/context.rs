@@ -60,6 +60,10 @@ pub enum ContextEvent {
         source_app: Option<String>,
     },
     ClipboardChanged,
+    /// A previously emitted selection is now empty
+    /// (click elsewhere, Esc, caret moved): dismiss
+    /// contextual actions immediately, clock returns.
+    SelectionCleared,
 }
 
 /// Running context worker. Dropping it shuts everything
@@ -136,7 +140,12 @@ mod imp {
     const DRAG_THRESHOLD_PX: i32 = 5;
 
     enum Trigger {
+        /// Appearance query: full debounce so actions never
+        /// flicker while the user is still selecting.
         Query(u64),
+        /// Disappearance check: fast (60ms) so clearing a
+        /// selection dismisses actions almost immediately.
+        CheckCleared(u64),
         Stop,
     }
 
@@ -190,12 +199,25 @@ mod imp {
     /// Ask the UIA thread to (re)check the selection after
     /// the debounce. Cheap: one atomic bump + channel send.
     fn trigger_selection() {
+        trigger(false);
+    }
+
+    fn trigger_cleared_check() {
+        trigger(true);
+    }
+
+    fn trigger(fast: bool) {
         if let Some(shared) = shared() {
             if shared.stop.load(Ordering::Relaxed) {
                 return;
             }
             let generation = shared.generation.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = shared.trigger_tx.send(Trigger::Query(generation));
+            let msg = if fast {
+                Trigger::CheckCleared(generation)
+            } else {
+                Trigger::Query(generation)
+            };
+            let _ = shared.trigger_tx.send(msg);
         }
     }
 
@@ -591,6 +613,10 @@ mod imp {
                         DRAG_MOVED.store(false, Ordering::Relaxed);
                         if was_drag {
                             trigger_selection();
+                        } else {
+                            // Plain click: selection likely
+                            // cleared (click elsewhere).
+                            trigger_cleared_check();
                         }
                     }
                     // Double-click selects a word in most apps.
@@ -626,6 +652,23 @@ mod imp {
                             SHIFT_DOWN.store(true, Ordering::Relaxed);
                         } else if is_ctrl {
                             CTRL_DOWN.store(true, Ordering::Relaxed);
+                        } else if !SHIFT_DOWN.load(Ordering::Relaxed)
+                            && matches!(
+                                vk,
+                                x if x == VK_ESCAPE.0 as u32
+                                    || x == VK_LEFT.0 as u32
+                                    || x == VK_RIGHT.0 as u32
+                                    || x == VK_UP.0 as u32
+                                    || x == VK_DOWN.0 as u32
+                                    || x == VK_HOME.0 as u32
+                                    || x == VK_END.0 as u32
+                                    || x == VK_BACK.0 as u32
+                                    || x == VK_DELETE.0 as u32
+                            )
+                        {
+                            // Caret move / Esc / edit: selection
+                            // likely cleared.
+                            trigger_cleared_check();
                         } else if SHIFT_DOWN.load(Ordering::Relaxed)
                             && matches!(
                                 vk,
@@ -694,15 +737,32 @@ mod imp {
         let _ = ready_tx.send(true);
 
         let mut last_sent: Option<String> = None;
-        while let Ok(Trigger::Query(mut generation)) = trigger_rx.recv() {
+        while let Ok(first) = trigger_rx.recv() {
+            let (mut generation, mut fast) = match first {
+                Trigger::Query(g) => (g, false),
+                Trigger::CheckCleared(g) => (g, true),
+                Trigger::Stop => break,
+            };
             // Debounce: keep waiting while newer triggers
             // arrive (drag still settling, Shift+arrow held
             // with key repeat). Only the latest generation
             // is queried.
             let mut stopped = false;
             loop {
-                match trigger_rx.recv_timeout(debounce) {
-                    Ok(Trigger::Query(newer)) => generation = newer,
+                let wait = if fast {
+                    Duration::from_millis(60)
+                } else {
+                    debounce
+                };
+                match trigger_rx.recv_timeout(wait) {
+                    Ok(Trigger::Query(newer)) => {
+                        generation = newer;
+                        fast = false;
+                    }
+                    Ok(Trigger::CheckCleared(newer)) => {
+                        generation = newer;
+                        fast = true;
+                    }
                     Ok(Trigger::Stop) => {
                         stopped = true;
                         break;
@@ -750,9 +810,16 @@ mod imp {
                     }
                 }
                 QueryOutcome::Empty => {
-                    // Selection cleared: the same text may
-                    // legitimately be selected again later.
-                    last_sent = None;
+                    // Selection cleared: dismiss actions
+                    // immediately (clock returns). Only emit
+                    // if we had shown a selection, so plain
+                    // clicks elsewhere stay silent. Blocked
+                    // (password/excluded/own process, e.g.
+                    // clicking the notch action itself) never
+                    // emits, avoiding a dismiss race.
+                    if last_sent.take().is_some() {
+                        let _ = shared.tx.try_send(ContextEvent::SelectionCleared);
+                    }
                 }
                 QueryOutcome::Blocked => {}
             }
