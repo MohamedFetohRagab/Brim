@@ -1346,15 +1346,27 @@ impl eframe::App for NotchApp {
                 ("context-phone", "+20 100 123 4567"),
                 ("context-qr", "https://github.com/MohamedFetohRagab/Brim"),
             ];
-            if self.smoke_idx >= pages.len() + SMOKE_CONTEXT.len() {
+            // Final stage after the context stages: the pen
+            // overlay with its shapes bar + demo shapes
+            // (BRIM_SMOKE_PEN_SHAPES). The overlay is a separate
+            // fullscreen window, so the egui self-screenshot
+            // below cannot capture it — only a CI desktop
+            // screenshot during this stage can, and that timing
+            // is not guaranteed. Best effort; the marker still
+            // proves the stage ran.
+            let pen_stage = self.smoke_idx == pages.len() + SMOKE_CONTEXT.len();
+            if self.smoke_idx > pages.len() + SMOKE_CONTEXT.len() {
                 if let Some(dir) = &self.smoke_dir {
                     let _ = std::fs::write(dir.join("done.ready"), "done");
                 }
                 crate::log::info("smoke cycle complete; exiting");
                 std::process::exit(0);
             }
-            let context_stage = self.smoke_idx.checked_sub(pages.len());
-            self.expanded = context_stage.is_none();
+            let context_stage = self
+                .smoke_idx
+                .checked_sub(pages.len())
+                .filter(|stage| *stage < SMOKE_CONTEXT.len());
+            self.expanded = context_stage.is_none() && !pen_stage;
             self.revealed = true;
             self.manual_retract = false;
             self.hidden = false;
@@ -1366,9 +1378,14 @@ impl eframe::App for NotchApp {
                 None
             };
             if self.smoke_page_at.is_none()
-                || (context_stage.is_none() && self.page != pages[self.smoke_idx])
+                || (context_stage.is_none() && !pen_stage && self.page != pages[self.smoke_idx])
             {
-                if let Some(stage) = context_stage {
+                if pen_stage {
+                    self.context_card = None;
+                    crate::log::info("smoke pen-shapes: opening pen overlay demo");
+                    std::env::set_var("BRIM_SMOKE_PEN_SHAPES", "1");
+                    crate::pen_overlay::open();
+                } else if let Some(stage) = context_stage {
                     let (name, sample) = SMOKE_CONTEXT[stage];
                     let mut classified = crate::context::classify(sample);
                     classified.original.clear();
@@ -1405,6 +1422,7 @@ impl eframe::App for NotchApp {
                     if let Some(dir) = &self.smoke_dir {
                         let label = match context_stage {
                             Some(stage) => SMOKE_CONTEXT[stage].0.to_string(),
+                            None if pen_stage => "pen-shapes".to_string(),
                             None => pages[self.smoke_idx].label().to_lowercase(),
                         };
                         let name = format!("{:02}-{}.ready", self.smoke_idx, label);
@@ -1417,7 +1435,10 @@ impl eframe::App for NotchApp {
                         ));
                     }
                 }
-                if at.elapsed() >= Duration::from_millis(4000) {
+                // Pen demo auto-closes after ~6s; dwell 7s so
+                // it closes itself before the cycle exits.
+                let dwell = if pen_stage { 7000 } else { 4000 };
+                if at.elapsed() >= Duration::from_millis(dwell) {
                     self.smoke_idx += 1;
                     self.smoke_page_at = None;
                 }

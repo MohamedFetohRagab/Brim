@@ -18,6 +18,14 @@
 //!   top-center horizontal bar), inside the same window,
 //!   hit-tested manually, so colors always switch
 //! - Esc or the Close button exits; right-drag erases
+//! - Shapes tool (2 Jan 2027): the Shapes slot toggles a small
+//!   bar left of the toolbar (square / rectangle / circle /
+//!   triangle / line / arrow); dragging on the canvas drags the
+//!   shape out with a live preview (canvas snapshot at drag
+//!   start, restored + redrawn per move, committed on release)
+//! - the drawing persists across overlay close/reopen AND app
+//!   restart in %APPDATA%\Brim\pen-canvas.bin (saved on stroke /
+//!   shape end, Clear, and close; only Clear erases it)
 
 /// Pen column icons v3 (31 Dec 2026: user rejected outline
 /// icon quality twice). Lucide outline glyphs as
@@ -86,6 +94,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     static PEN_OPEN: AtomicBool = AtomicBool::new(false);
+    const SMOKE_TIMER_ID: usize = 1;
     /// Set when the toolbar magnifier icon is clicked: the pen
     /// overlay closes first, then the lens opens (31 Dec 2026,
     /// user: magnifier lives in the pen column, not as its own
@@ -122,8 +131,39 @@ mod imp {
         Thicker,
         Magnifier,
         Eraser,
+        Shapes,
         Clear,
         Close,
+    }
+
+    /// Drag-out shapes (2 Jan 2027). Outlines only, drawn with
+    /// the current color/width via the stamp/segment primitives.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Shape {
+        Square,
+        Rectangle,
+        Circle,
+        Triangle,
+        Line,
+        Arrow,
+    }
+
+    const SHAPES: [Shape; 6] = [
+        Shape::Square,
+        Shape::Rectangle,
+        Shape::Circle,
+        Shape::Triangle,
+        Shape::Line,
+        Shape::Arrow,
+    ];
+
+    /// In-progress shape drag: full-canvas snapshot taken at
+    /// drag start; each move restores the previous preview's
+    /// bbox from it and redraws, so the preview never smears.
+    struct ShapeDrag {
+        start: (i32, i32),
+        snapshot: Vec<u8>,
+        prev_bbox: RECT,
     }
 
     struct Pen {
@@ -144,6 +184,26 @@ mod imp {
         /// separately from the pen width.
         eraser_size: f32,
         eraser: bool,
+        /// Shape mode: left-drag drags out `shape` instead of a
+        /// freehand stroke. Picking a color keeps it; picking the
+        /// eraser (or re-picking the active shape) exits it.
+        shape_mode: bool,
+        shape: Shape,
+        /// Shape-picker bar left of the toolbar. It is drawn
+        /// into the same DIB, so the pixels under it are backed
+        /// up on open and restored on close — opening the bar
+        /// never destroys drawing underneath it.
+        shapes_open: bool,
+        shape_bar: RECT,
+        shape_buttons: Vec<(RECT, Shape)>,
+        bar_backup: Vec<u8>,
+        bar_backup_rect: RECT,
+        hover_shape: Option<Shape>,
+        shape_drag: Option<ShapeDrag>,
+        /// BRIM_SMOKE_PEN_SHAPES demo: bar open + demo shapes,
+        /// auto-close; canvas saves are suppressed so the demo
+        /// never overwrites the user's persisted drawing.
+        smoke_demo: bool,
         drawing: bool,
         erase_drag: bool,
         last: (i32, i32),
@@ -228,12 +288,12 @@ mod imp {
         // Vertical toolbar on the right edge, vertically centered
         // (31 Dec 2026: user drew it mid-right, tall and narrow).
         // Height = padding + 6 colors + divider + -/value/+ +
-        // Magnifier/Eraser/Clear/Close icons, matching
+        // Magnifier/Eraser/Shapes/Clear/Close icons, matching
         // layout_buttons below.
         // 56 wide (31 Dec 2026): icon buttons instead of text
         // pills, so the whole column is one uniform narrow width.
         let toolbar_w = (56.0 * scale) as i32;
-        let toolbar_h = (570.0 * scale) as i32;
+        let toolbar_h = (614.0 * scale) as i32;
         let margin = (16.0 * scale) as i32;
         let top = ((h - toolbar_h) / 2).max(0);
         let toolbar = RECT {
@@ -259,6 +319,16 @@ mod imp {
             width: saved.width.clamp(1.0, 16.0),
             eraser_size: saved.eraser_size.clamp(20.0, 200.0),
             eraser: false,
+            shape_mode: false,
+            shape: Shape::Rectangle,
+            shapes_open: false,
+            shape_bar: RECT::default(),
+            shape_buttons: Vec::new(),
+            bar_backup: Vec::new(),
+            bar_backup_rect: RECT::default(),
+            hover_shape: None,
+            shape_drag: None,
+            smoke_demo: std::env::var_os("BRIM_SMOKE_PEN_SHAPES").is_some(),
             drawing: false,
             erase_drag: false,
             last: (0, 0),
@@ -291,6 +361,24 @@ mod imp {
         (*pen_ptr).hwnd = hwnd;
         layout_buttons(&mut *pen_ptr);
         clear_canvas(&mut *pen_ptr);
+        // Restore the persisted drawing (2 Jan 2027): remembered
+        // across overlay close/reopen and app restart; only the
+        // Clear button erases it. Ignored if the saved screen
+        // size differs from the current one.
+        if load_canvas(&mut *pen_ptr) {
+            draw_toolbar(&mut *pen_ptr);
+        }
+        if (*pen_ptr).smoke_demo {
+            // CI smoke demo (BRIM_SMOKE_PEN_SHAPES=1): shapes bar
+            // open over a few demo shapes, auto-close after ~6s
+            // so a desktop screenshot can catch the real overlay.
+            // Saves are suppressed in demo mode (see save_canvas),
+            // so the user's persisted drawing is untouched.
+            draw_smoke_demo(&mut *pen_ptr);
+            open_shape_bar(&mut *pen_ptr);
+            draw_toolbar(&mut *pen_ptr);
+            let _ = SetTimer(Some(hwnd), SMOKE_TIMER_ID, 6000, None);
+        }
         present(&*pen_ptr);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -361,10 +449,40 @@ mod imp {
                 }
                 let pen = &mut *pen_ptr;
                 let (x, y) = mouse_xy(lparam);
+                // Shape-picker bar hit-tests before toolbar/canvas.
+                if msg == WM_LBUTTONDOWN && pen.shapes_open {
+                    if let Some(shape) = hit_shape_button(pen, x, y) {
+                        // Re-picking the active shape exits shape
+                        // mode back to freehand; any other pick
+                        // activates it (eraser off). Bar closes.
+                        if pen.shape_mode && pen.shape == shape {
+                            pen.shape_mode = false;
+                        } else {
+                            pen.shape = shape;
+                            pen.shape_mode = true;
+                            pen.eraser = false;
+                        }
+                        let bar = pen.bar_backup_rect;
+                        close_shape_bar(pen);
+                        draw_toolbar(pen);
+                        present_dirty(pen, union_rect(bar, pen.toolbar));
+                        return LRESULT(0);
+                    }
+                }
                 if msg == WM_LBUTTONDOWN {
                     if let Some(action) = hit_button(pen, x, y) {
+                        // Any toolbar action other than Shapes
+                        // dismisses the picker bar first (restoring
+                        // the drawing under it).
+                        let mut dirty = pen.toolbar;
+                        if pen.shapes_open && action != Action::Shapes {
+                            dirty = union_rect(dirty, pen.bar_backup_rect);
+                            close_shape_bar(pen);
+                        }
                         match action {
                             Action::Color(i) => {
+                                // Color keeps shape mode; only the
+                                // eraser turns off.
                                 pen.color = i;
                                 pen.eraser = false;
                                 save_state(pen);
@@ -372,7 +490,9 @@ mod imp {
                             // Contextual size control (v16): +/- adjusts
                             // the ACTIVE tool. Eraser steps 10px from
                             // its 100px start; pen steps 1px. Sizes are
-                            // remembered separately.
+                            // remembered separately. Shape mode is
+                            // not the eraser, so +/- sizes the shape
+                            // outline (pen width).
                             Action::Thinner => {
                                 if pen.eraser {
                                     pen.eraser_size = (pen.eraser_size - 10.0).max(20.0);
@@ -394,8 +514,28 @@ mod imp {
                                 let _ = DestroyWindow(hwnd);
                                 return LRESULT(0);
                             }
-                            Action::Eraser => pen.eraser = !pen.eraser,
-                            Action::Clear => clear_canvas(pen),
+                            Action::Eraser => {
+                                pen.eraser = !pen.eraser;
+                                if pen.eraser {
+                                    // Eraser exits shape mode.
+                                    pen.shape_mode = false;
+                                }
+                            }
+                            Action::Shapes => {
+                                if pen.shapes_open {
+                                    dirty = union_rect(dirty, pen.bar_backup_rect);
+                                    close_shape_bar(pen);
+                                } else {
+                                    open_shape_bar(pen);
+                                    dirty = union_rect(dirty, pen.bar_backup_rect);
+                                }
+                            }
+                            Action::Clear => {
+                                clear_canvas(pen);
+                                // Clear is the only erase: persist
+                                // the empty canvas too.
+                                save_canvas(pen);
+                            }
                             Action::Close => {
                                 let _ = DestroyWindow(hwnd);
                                 return LRESULT(0);
@@ -405,11 +545,49 @@ mod imp {
                         if action == Action::Clear {
                             present(pen);
                         } else {
-                            let t = pen.toolbar;
-                            present_dirty(pen, t);
+                            present_dirty(pen, dirty);
                         }
                         return LRESULT(0);
                     }
+                }
+                // Clicking the canvas while the picker bar is open
+                // only dismisses the bar (either button) — it must
+                // not stamp/erase a dot the user didn't ask for.
+                if pen.shapes_open {
+                    let bar = pen.bar_backup_rect;
+                    close_shape_bar(pen);
+                    draw_toolbar(pen);
+                    present_dirty(pen, union_rect(bar, pen.toolbar));
+                    return LRESULT(0);
+                }
+                // Shape drag (left button, shape mode): snapshot
+                // the canvas; moves restore + redraw the preview,
+                // release commits. Right-drag stays the temporary
+                // eraser even in shape mode.
+                if msg == WM_LBUTTONDOWN && pen.shape_mode && !pen.eraser {
+                    let total = (pen.w * pen.h * 4) as usize;
+                    let snapshot = std::slice::from_raw_parts(pen.bits, total).to_vec();
+                    pen.shape_drag = Some(ShapeDrag {
+                        start: (x, y),
+                        snapshot,
+                        prev_bbox: RECT {
+                            left: x,
+                            top: y,
+                            right: x,
+                            bottom: y,
+                        },
+                    });
+                    pen.drawing = true;
+                    pen.erase_drag = false;
+                    pen.last = (x, y);
+                    apply_cursor(pen, x, y);
+                    SetCapture(hwnd);
+                    let bbox = draw_shape(pen, pen.shape, (x, y), (x, y));
+                    if let Some(drag) = &mut pen.shape_drag {
+                        drag.prev_bbox = bbox;
+                    }
+                    present_dirty(pen, bbox);
+                    return LRESULT(0);
                 }
                 // Start a stroke (right button = temporary eraser).
                 pen.drawing = true;
@@ -438,11 +616,21 @@ mod imp {
                 let (mut x, mut y) = mouse_xy(lparam);
                 if !pen.drawing {
                     let hit = hit_button(pen, x, y);
-                    if hit != pen.hover {
+                    let hit_shape = if pen.shapes_open {
+                        hit_shape_button(pen, x, y)
+                    } else {
+                        None
+                    };
+                    if hit != pen.hover || hit_shape != pen.hover_shape {
                         pen.hover = hit;
+                        pen.hover_shape = hit_shape;
                         draw_toolbar(pen);
-                        let t = pen.toolbar;
-                        present_dirty(pen, t);
+                        let mut dirty = pen.toolbar;
+                        if pen.shapes_open {
+                            redraw_shape_bar(pen);
+                            dirty = union_rect(dirty, pen.bar_backup_rect);
+                        }
+                        present_dirty(pen, dirty);
                     }
                     apply_cursor(pen, x, y);
                     return LRESULT(0);
@@ -458,6 +646,28 @@ mod imp {
                     y = ny;
                 }
                 apply_cursor(pen, x, y);
+                // Shape preview: restore the previous preview's
+                // bbox from the drag-start snapshot, redraw the
+                // shape at the new drag point.
+                if pen.shape_drag.is_some() {
+                    let (start, prev) = {
+                        let drag = pen.shape_drag.as_ref().unwrap();
+                        (drag.start, drag.prev_bbox)
+                    };
+                    restore_region_from_snapshot(pen, prev);
+                    let bbox = draw_shape(pen, pen.shape, start, (x, y));
+                    if let Some(drag) = &mut pen.shape_drag {
+                        drag.prev_bbox = bbox;
+                    }
+                    pen.last = (x, y);
+                    let mut dirty = union_rect(prev, bbox);
+                    if rects_overlap(dirty, pen.toolbar) {
+                        draw_toolbar(pen);
+                        dirty = union_rect(dirty, pen.toolbar);
+                    }
+                    present_dirty(pen, dirty);
+                    return LRESULT(0);
+                }
                 let from = pen.last;
                 segment(pen, from, (x, y));
                 pen.last = (x, y);
@@ -481,8 +691,32 @@ mod imp {
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 if !pen_ptr.is_null() {
-                    (*pen_ptr).drawing = false;
-                    (*pen_ptr).erase_drag = false;
+                    let pen = &mut *pen_ptr;
+                    let was_drawing = pen.drawing;
+                    // Commit a shape drag at the release point,
+                    // then persist. Freehand/erase strokes persist
+                    // at stroke end too.
+                    if msg == WM_LBUTTONUP && pen.shape_drag.is_some() {
+                        let (x, y) = mouse_xy(lparam);
+                        let (start, prev) = {
+                            let drag = pen.shape_drag.as_ref().unwrap();
+                            (drag.start, drag.prev_bbox)
+                        };
+                        restore_region_from_snapshot(pen, prev);
+                        let bbox = draw_shape(pen, pen.shape, start, (x, y));
+                        pen.shape_drag = None;
+                        let mut dirty = union_rect(prev, bbox);
+                        if rects_overlap(dirty, pen.toolbar) {
+                            draw_toolbar(pen);
+                            dirty = union_rect(dirty, pen.toolbar);
+                        }
+                        present_dirty(pen, dirty);
+                        save_canvas(pen);
+                    } else if was_drawing {
+                        save_canvas(pen);
+                    }
+                    pen.drawing = false;
+                    pen.erase_drag = false;
                 }
                 let _ = ReleaseCapture();
                 LRESULT(0)
@@ -494,7 +728,21 @@ mod imp {
                 let _ = ValidateRect(Some(hwnd), None);
                 LRESULT(0)
             }
+            WM_TIMER => {
+                // Smoke demo auto-close (BRIM_SMOKE_PEN_SHAPES).
+                if wparam.0 == SMOKE_TIMER_ID {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
+                // Persist on every close path (Esc, Close,
+                // middle-click, magnifier hand-off) so reopening
+                // the pen — even after an app restart — shows the
+                // same drawing. Only Clear erases it.
+                if !pen_ptr.is_null() {
+                    save_canvas(&*pen_ptr);
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -555,7 +803,9 @@ mod imp {
     /// Hand over toolbar, dashed eraser circle in eraser mode /
     /// right-drag erase, crosshair otherwise.
     unsafe fn apply_cursor(pen: &mut Pen, x: i32, y: i32) {
-        if hit_button(pen, x, y).is_some() {
+        if hit_button(pen, x, y).is_some()
+            || (pen.shapes_open && hit_shape_button(pen, x, y).is_some())
+        {
             if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
                 SetCursor(Some(cursor));
             }
@@ -581,11 +831,18 @@ mod imp {
             .map(|(_, a)| *a)
     }
 
+    fn hit_shape_button(pen: &Pen, x: i32, y: i32) -> Option<Shape> {
+        pen.shape_buttons
+            .iter()
+            .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .map(|(_, s)| *s)
+    }
+
     unsafe fn layout_buttons(pen: &mut Pen) {
         // Vertical column (31 Dec 2026): same controls as the old
         // horizontal bar, stacked top-to-bottom on the right edge:
         // colors, divider, -, size value, +, Magnifier, Eraser,
-        // Clear, Close.
+        // Shapes, Clear, Close.
         let s = pen.scale;
         let t = pen.toolbar;
         let cx = (t.left + t.right) / 2;
@@ -626,12 +883,151 @@ mod imp {
         push(&mut buttons, &mut y, 40.0, 34.0, Action::Thicker);
         y += (4.0 * s) as i32;
         // Icon buttons (31 Dec 2026), same 40px column width as
-        // +/- above: magnifier, eraser, trash (clear), X (close).
+        // +/- above: magnifier, eraser, shapes (2 Jan 2027,
+        // glyph = current shape), trash (clear), X (close).
         push(&mut buttons, &mut y, 40.0, 38.0, Action::Magnifier);
         push(&mut buttons, &mut y, 40.0, 38.0, Action::Eraser);
+        push(&mut buttons, &mut y, 40.0, 38.0, Action::Shapes);
         push(&mut buttons, &mut y, 40.0, 38.0, Action::Clear);
         push(&mut buttons, &mut y, 40.0, 38.0, Action::Close);
         pen.buttons = buttons;
+    }
+
+    /// Shape-picker bar geometry: a second uniform column the
+    /// same width as the toolbar, immediately to its left,
+    /// vertically centered on the Shapes button (clamped to the
+    /// screen). Six 40x38 choices with the toolbar's padding.
+    unsafe fn layout_shape_bar(pen: &mut Pen) {
+        let s = pen.scale;
+        let bar_w = (56.0 * s) as i32;
+        let bar_h = (286.0 * s) as i32; // 14 + 6*38 + 5*6 + 14
+        let gap = (10.0 * s) as i32;
+        let right = pen.toolbar.left - gap;
+        let left = (right - bar_w).max(0);
+        let shapes_cy = pen
+            .buttons
+            .iter()
+            .find(|(_, a)| *a == Action::Shapes)
+            .map(|(r, _)| (r.top + r.bottom) / 2)
+            .unwrap_or(pen.h / 2);
+        let margin = (8.0 * s) as i32;
+        let top = (shapes_cy - bar_h / 2).clamp(margin, (pen.h - margin - bar_h).max(margin));
+        pen.shape_bar = RECT {
+            left,
+            top,
+            right: left + bar_w,
+            bottom: top + bar_h,
+        };
+        let cx = (left + left + bar_w) / 2;
+        let mut y = top + (14.0 * s) as i32;
+        let bw = (40.0 * s) as i32;
+        let bh = (38.0 * s) as i32;
+        pen.shape_buttons = SHAPES
+            .iter()
+            .map(|shape| {
+                let rect = RECT {
+                    left: cx - bw / 2,
+                    top: y,
+                    right: cx + bw / 2,
+                    bottom: y + bh,
+                };
+                y += bh + (6.0 * s) as i32;
+                (rect, *shape)
+            })
+            .collect();
+    }
+
+    fn clamp_rect(pen: &Pen, r: RECT) -> RECT {
+        RECT {
+            left: r.left.clamp(0, pen.w),
+            top: r.top.clamp(0, pen.h),
+            right: r.right.clamp(0, pen.w),
+            bottom: r.bottom.clamp(0, pen.h),
+        }
+    }
+
+    /// Copy a DIB region out (rows packed, BGRA).
+    unsafe fn snapshot_region(pen: &Pen, rect: RECT) -> Vec<u8> {
+        let rect = clamp_rect(pen, rect);
+        let row = ((rect.right - rect.left) * 4) as usize;
+        let mut out = Vec::with_capacity(row * (rect.bottom - rect.top).max(0) as usize);
+        for y in rect.top..rect.bottom {
+            let idx = ((y * pen.w + rect.left) * 4) as usize;
+            out.extend_from_slice(std::slice::from_raw_parts(pen.bits.add(idx), row));
+        }
+        out
+    }
+
+    /// Write packed BGRA rows back into a DIB region.
+    unsafe fn restore_region(pen: &mut Pen, rect: RECT, data: &[u8]) {
+        let rect = clamp_rect(pen, rect);
+        let row = ((rect.right - rect.left) * 4) as usize;
+        for (i, y) in (rect.top..rect.bottom).enumerate() {
+            let Some(src) = data.get(i * row..(i + 1) * row) else {
+                break;
+            };
+            let idx = ((y * pen.w + rect.left) * 4) as usize;
+            std::slice::from_raw_parts_mut(pen.bits.add(idx), row).copy_from_slice(src);
+        }
+    }
+
+    /// Restore a region from the in-progress shape drag's
+    /// full-canvas snapshot (preview erase step).
+    unsafe fn restore_region_from_snapshot(pen: &mut Pen, rect: RECT) {
+        let rect = clamp_rect(pen, rect);
+        let Some(drag) = &pen.shape_drag else { return };
+        let row = ((rect.right - rect.left) * 4) as usize;
+        // Copy rows out of the snapshot first: pen is borrowed
+        // mutably for the DIB writes below.
+        let mut rows = Vec::with_capacity(row * (rect.bottom - rect.top).max(0) as usize);
+        for y in rect.top..rect.bottom {
+            let idx = ((y * pen.w + rect.left) * 4) as usize;
+            if let Some(src) = drag.snapshot.get(idx..idx + row) {
+                rows.extend_from_slice(src);
+            }
+        }
+        restore_region(pen, rect, &rows);
+    }
+
+    /// Open the picker bar: back up the pixels under it first,
+    /// so closing restores the drawing exactly.
+    unsafe fn open_shape_bar(pen: &mut Pen) {
+        layout_shape_bar(pen);
+        let b = pen.shape_bar;
+        pen.bar_backup_rect = clamp_rect(
+            pen,
+            RECT {
+                left: b.left - 1,
+                top: b.top - 1,
+                right: b.right + 1,
+                bottom: b.bottom + 1,
+            },
+        );
+        pen.bar_backup = snapshot_region(pen, pen.bar_backup_rect);
+        pen.shapes_open = true;
+        pen.hover_shape = None;
+        draw_shape_bar(pen);
+    }
+
+    /// Close the picker bar, restoring the backed-up pixels.
+    unsafe fn close_shape_bar(pen: &mut Pen) {
+        if !pen.shapes_open {
+            return;
+        }
+        let rect = pen.bar_backup_rect;
+        let backup = std::mem::take(&mut pen.bar_backup);
+        restore_region(pen, rect, &backup);
+        pen.shapes_open = false;
+        pen.hover_shape = None;
+    }
+
+    /// Hover redraw without compositing the bar over itself:
+    /// restore the backup, then draw fresh.
+    unsafe fn redraw_shape_bar(pen: &mut Pen) {
+        let rect = pen.bar_backup_rect;
+        let backup = pen.bar_backup.clone();
+        restore_region(pen, rect, &backup);
+        draw_shape_bar(pen);
     }
 
     // ---- software rasterizer into the DIB (premultiplied BGRA) ----
@@ -746,6 +1142,133 @@ mod imp {
         draw_toolbar(pen);
     }
 
+    // ---- canvas persistence (2 Jan 2027) ----
+    // File: %APPDATA%\Brim\pen-canvas.bin (config::config_dir),
+    // header magic + width + height (u32 LE), then the full DIB
+    // as premultiplied BGRA with the toolbar (and picker bar)
+    // region cleared to the alpha=1 background. Saved on stroke
+    // / shape end, Clear, and close; loaded on open when the
+    // saved size matches the current screen exactly. Only Clear
+    // erases the drawing.
+    const CANVAS_MAGIC: &[u8; 8] = b"BRIMPEN1";
+    const CANVAS_HEADER: usize = 16;
+    /// Sanity cap: ~8K at 4 bytes/px. A bigger file is not a
+    /// canvas we wrote; ignore it instead of reading it in.
+    const CANVAS_MAX_BYTES: u64 = 160 * 1024 * 1024;
+
+    fn canvas_path() -> std::path::PathBuf {
+        crate::config::config_dir().join("pen-canvas.bin")
+    }
+
+    unsafe fn save_canvas(pen: &Pen) {
+        if pen.smoke_demo {
+            return; // demo shapes must never overwrite the real canvas
+        }
+        if let Err(e) = save_canvas_inner(pen) {
+            crate::log::error(&format!("pen canvas save failed: {e}"));
+        }
+    }
+
+    unsafe fn save_canvas_inner(pen: &Pen) -> std::io::Result<()> {
+        use std::io::Write;
+        let total = (pen.w as i64 * pen.h as i64 * 4) as usize;
+        if pen.w <= 0 || pen.h <= 0 || total as u64 > CANVAS_MAX_BYTES {
+            return Ok(());
+        }
+        // Base pixels: an in-progress shape preview is not part
+        // of the drawing yet, so save its drag-start snapshot.
+        let mut pixels: Vec<u8> = match &pen.shape_drag {
+            Some(drag) if drag.snapshot.len() == total => drag.snapshot.clone(),
+            _ => std::slice::from_raw_parts(pen.bits, total).to_vec(),
+        };
+        // The picker bar is UI, not drawing: put back what was
+        // under it before clearing UI regions.
+        if pen.shapes_open && !pen.bar_backup.is_empty() {
+            let rect = clamp_rect(pen, pen.bar_backup_rect);
+            let row = ((rect.right - rect.left) * 4) as usize;
+            for (i, y) in (rect.top..rect.bottom).enumerate() {
+                let dst = ((y * pen.w + rect.left) * 4) as usize;
+                if let Some(src) = pen.bar_backup.get(i * row..(i + 1) * row) {
+                    pixels[dst..dst + row].copy_from_slice(src);
+                }
+            }
+        }
+        // Clear the toolbar (+ its 1px border) so the saved
+        // canvas holds drawing only; the bar is redrawn on open.
+        let t = pen.toolbar;
+        let clear = clamp_rect(
+            pen,
+            RECT {
+                left: t.left - 1,
+                top: t.top - 1,
+                right: t.right + 1,
+                bottom: t.bottom + 1,
+            },
+        );
+        for y in clear.top..clear.bottom {
+            for x in clear.left..clear.right {
+                let idx = ((y * pen.w + x) * 4) as usize;
+                pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 1]);
+            }
+        }
+        let path = canvas_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Atomic-ish, same pattern as persist::save_json: write
+        // tmp in the same dir, fsync, rename over the old file.
+        let tmp = path.with_extension("bin.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(CANVAS_MAGIC)?;
+            f.write_all(&(pen.w as u32).to_le_bytes())?;
+            f.write_all(&(pen.h as u32).to_le_bytes())?;
+            f.write_all(&pixels)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)
+    }
+
+    /// Load the persisted canvas into the DIB. Returns false
+    /// (leaving the cleared canvas) when there is no file, the
+    /// header/size doesn't match this screen, or it is corrupt.
+    unsafe fn load_canvas(pen: &mut Pen) -> bool {
+        let path = canvas_path();
+        let total = (pen.w as i64 * pen.h as i64 * 4) as usize;
+        let expected = (CANVAS_HEADER + total) as u64;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() == expected && expected <= CANVAS_MAX_BYTES => {}
+            _ => return false,
+        }
+        let Ok(data) = std::fs::read(&path) else {
+            return false;
+        };
+        if data.len() as u64 != expected || &data[..8] != CANVAS_MAGIC {
+            return false;
+        }
+        let w = u32::from_le_bytes(data[8..12].try_into().unwrap()) as i32;
+        let h = u32::from_le_bytes(data[12..16].try_into().unwrap()) as i32;
+        if w != pen.w || h != pen.h {
+            return false;
+        }
+        let dst = std::slice::from_raw_parts_mut(pen.bits, total);
+        dst.copy_from_slice(&data[CANVAS_HEADER..]);
+        // Sanitize: alpha=0 pixels would be click-through holes
+        // in the layered window, and premultiplied channels must
+        // not exceed alpha. A file we wrote already satisfies
+        // both; this only bites on corruption/tampering.
+        for px in dst.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                px.copy_from_slice(&[0, 0, 0, 1]);
+            } else {
+                px[0] = px[0].min(px[3]);
+                px[1] = px[1].min(px[3]);
+                px[2] = px[2].min(px[3]);
+            }
+        }
+        true
+    }
+
     unsafe fn stamp(pen: &mut Pen, x: i32, y: i32) {
         if pen.eraser || pen.erase_drag {
             // Erase back to the alpha=1 background.
@@ -783,6 +1306,223 @@ mod imp {
             let y = (from.1 as f32 + (to.1 - from.1) as f32 * t).round() as i32;
             stamp(pen, x, y);
         }
+    }
+
+    /// Thin explicit-color line for toolbar/bar glyphs (the
+    /// canvas stamp would use the current pen color/width).
+    unsafe fn line_thin(pen: &mut Pen, from: (i32, i32), to: (i32, i32), c: (u8, u8, u8), a: u8) {
+        let dist = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32);
+        let steps = (dist / 1.5).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = (from.0 as f32 + (to.0 - from.0) as f32 * t).round() as i32;
+            let y = (from.1 as f32 + (to.1 - from.1) as f32 * t).round() as i32;
+            fill_circle(pen, x, y, 1.15 * pen.scale, c, a);
+        }
+    }
+
+    /// Small manually-drawn shape glyph for the Shapes slot and
+    /// the picker bar buttons (~22 logical px box).
+    unsafe fn draw_shape_glyph(pen: &mut Pen, shape: Shape, cx: i32, cy: i32, ink: (u8, u8, u8)) {
+        let s = pen.scale;
+        let hw = (11.0 * s) as i32; // half width
+        let hh = (9.0 * s) as i32; // half height
+        match shape {
+            Shape::Square => {
+                let r = (9.0 * s) as i32;
+                let pts = [
+                    (cx - r, cy - r),
+                    (cx + r, cy - r),
+                    (cx + r, cy + r),
+                    (cx - r, cy + r),
+                ];
+                for i in 0..4 {
+                    line_thin(pen, pts[i], pts[(i + 1) % 4], ink, 255);
+                }
+            }
+            Shape::Rectangle => {
+                let pts = [
+                    (cx - hw, cy - hh),
+                    (cx + hw, cy - hh),
+                    (cx + hw, cy + hh),
+                    (cx - hw, cy + hh),
+                ];
+                for i in 0..4 {
+                    line_thin(pen, pts[i], pts[(i + 1) % 4], ink, 255);
+                }
+            }
+            Shape::Circle => ring_w(pen, cx, cy, 9.5 * s, 1.15 * s, ink, 255),
+            Shape::Triangle => {
+                let pts = [(cx, cy - hh - 1), (cx + hw, cy + hh), (cx - hw, cy + hh)];
+                for i in 0..3 {
+                    line_thin(pen, pts[i], pts[(i + 1) % 3], ink, 255);
+                }
+            }
+            Shape::Line => line_thin(pen, (cx - hw, cy + hh), (cx + hw, cy - hh), ink, 255),
+            Shape::Arrow => {
+                let tip = (cx + hw, cy - hh);
+                line_thin(pen, (cx - hw, cy + hh), tip, ink, 255);
+                let head = (7.0 * s) as i32;
+                line_thin(pen, tip, (tip.0 - head, tip.1), ink, 255);
+                line_thin(pen, tip, (tip.0, tip.1 + head), ink, 255);
+            }
+        }
+    }
+
+    /// Draw a shape outline from drag start to current point in
+    /// the current color/width; returns the dirty bbox. Uses
+    /// the stamp/segment primitives with the eraser forced off.
+    unsafe fn draw_shape(pen: &mut Pen, shape: Shape, from: (i32, i32), to: (i32, i32)) -> RECT {
+        let (was_eraser, was_erase_drag) = (pen.eraser, pen.erase_drag);
+        pen.eraser = false;
+        pen.erase_drag = false;
+        let pad = stroke_radius(pen) as i32 + 3;
+        // Square forces equal sides, extending in the drag
+        // direction from the start corner.
+        let to = if shape == Shape::Square {
+            let side = (to.0 - from.0).abs().max((to.1 - from.1).abs());
+            let sx = if to.0 >= from.0 { 1 } else { -1 };
+            let sy = if to.1 >= from.1 { 1 } else { -1 };
+            (from.0 + sx * side, from.1 + sy * side)
+        } else {
+            to
+        };
+        let (x0, x1) = (from.0.min(to.0), from.0.max(to.0));
+        let (y0, y1) = (from.1.min(to.1), from.1.max(to.1));
+        let mut bbox = RECT {
+            left: x0 - pad,
+            top: y0 - pad,
+            right: x1 + pad,
+            bottom: y1 + pad,
+        };
+        match shape {
+            Shape::Square | Shape::Rectangle => {
+                let pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                for i in 0..4 {
+                    segment(pen, pts[i], pts[(i + 1) % 4]);
+                }
+            }
+            Shape::Circle => {
+                // Ellipse inscribed in the drag rect, parametric
+                // segments (a true circle when the drag is square).
+                let (cx, cy) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+                let (rx, ry) = ((x1 - x0) as f32 / 2.0, (y1 - y0) as f32 / 2.0);
+                if rx < 1.0 || ry < 1.0 {
+                    segment(pen, from, to);
+                } else {
+                    let spacing = (stroke_radius(pen) * 0.8).max(2.0);
+                    let steps = (((rx + ry) * std::f32::consts::PI) / spacing)
+                        .ceil()
+                        .clamp(24.0, 720.0) as i32;
+                    let pt = |i: i32| {
+                        let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+                        (
+                            (cx + rx * a.cos()).round() as i32,
+                            (cy + ry * a.sin()).round() as i32,
+                        )
+                    };
+                    for i in 0..steps {
+                        segment(pen, pt(i), pt(i + 1));
+                    }
+                }
+            }
+            Shape::Triangle => {
+                // Apex top-center, base along the bottom edge.
+                let pts = [((x0 + x1) / 2, y0), (x1, y1), (x0, y1)];
+                for i in 0..3 {
+                    segment(pen, pts[i], pts[(i + 1) % 3]);
+                }
+            }
+            Shape::Line => segment(pen, from, to),
+            Shape::Arrow => {
+                segment(pen, from, to);
+                let dist = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32);
+                if dist > 4.0 {
+                    let ang = ((to.1 - from.1) as f32).atan2((to.0 - from.0) as f32);
+                    let head = (dist * 0.28).clamp(14.0 * pen.scale, 56.0 * pen.scale);
+                    for side in [-0.45f32, 0.45] {
+                        let a = ang + std::f32::consts::PI + side;
+                        let tip = (
+                            (to.0 as f32 + head * a.cos()).round() as i32,
+                            (to.1 as f32 + head * a.sin()).round() as i32,
+                        );
+                        segment(pen, to, tip);
+                        bbox = union_rect(
+                            bbox,
+                            RECT {
+                                left: tip.0 - pad,
+                                top: tip.1 - pad,
+                                right: tip.0 + pad,
+                                bottom: tip.1 + pad,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        pen.eraser = was_eraser;
+        pen.erase_drag = was_erase_drag;
+        clamp_rect(pen, bbox)
+    }
+
+    /// Picker bar: same dark rounded column as the toolbar,
+    /// one glyph button per shape; the active shape is filled
+    /// accent like the active eraser.
+    unsafe fn draw_shape_bar(pen: &mut Pen) {
+        let s = pen.scale;
+        let b = pen.shape_bar;
+        let outer = RECT {
+            left: b.left - 1,
+            top: b.top - 1,
+            right: b.right + 1,
+            bottom: b.bottom + 1,
+        };
+        fill_rounded(pen, outer, 18.0 * s, (255, 255, 255), 46);
+        fill_rounded(pen, b, 17.0 * s, (16, 16, 20), 244);
+        for (rect, shape) in pen.shape_buttons.clone() {
+            let cx = (rect.left + rect.right) / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            let active = pen.shape_mode && pen.shape == shape;
+            if active {
+                fill_rounded(pen, rect, 12.0 * s, (56, 189, 248), 255);
+            } else {
+                let a = if pen.hover_shape == Some(shape) {
+                    58
+                } else {
+                    30
+                };
+                fill_rounded(pen, rect, 12.0 * s, (255, 255, 255), a);
+            }
+            let ink = if active {
+                (16, 16, 20)
+            } else {
+                (245, 245, 245)
+            };
+            draw_shape_glyph(pen, shape, cx, cy, ink);
+        }
+    }
+
+    /// Smoke demo shapes (BRIM_SMOKE_PEN_SHAPES): rectangle,
+    /// circle and triangle in palette colors, shape mode on.
+    /// Drawn over whatever canvas loaded; saves are suppressed
+    /// in demo mode so nothing here persists.
+    unsafe fn draw_smoke_demo(pen: &mut Pen) {
+        let (color, width) = (pen.color, pen.width);
+        pen.width = width.max(5.0);
+        pen.shape_mode = true;
+        pen.shape = Shape::Rectangle;
+        let (w, h) = (pen.w as f32, pen.h as f32);
+        let at = |fx: f32, fy: f32| ((w * fx) as i32, (h * fy) as i32);
+        pen.color = 0; // red rectangle
+        draw_shape(pen, Shape::Rectangle, at(0.16, 0.28), at(0.38, 0.54));
+        pen.color = 1; // sky circle
+        draw_shape(pen, Shape::Circle, at(0.44, 0.28), at(0.62, 0.54));
+        pen.color = 2; // green triangle
+        draw_shape(pen, Shape::Triangle, at(0.16, 0.62), at(0.38, 0.86));
+        pen.color = 3; // yellow arrow
+        draw_shape(pen, Shape::Arrow, at(0.44, 0.86), at(0.62, 0.62));
+        pen.color = color;
+        pen.width = width;
     }
 
     unsafe fn draw_toolbar(pen: &mut Pen) {
@@ -841,6 +1581,23 @@ mod imp {
                         // Clear selected ring, clear of the dot.
                         ring_w(pen, cx, cy, 15.5 * s, 1.1, (255, 255, 255), 255);
                     }
+                }
+                Action::Shapes => {
+                    // Glyph = current shape; filled accent while
+                    // shape mode is active (like the eraser),
+                    // brightened while the picker bar is open.
+                    if pen.shape_mode {
+                        fill_rounded(pen, rect, 12.0 * s, (56, 189, 248), 255);
+                    } else {
+                        let a = if hovered || pen.shapes_open { 58 } else { 30 };
+                        fill_rounded(pen, rect, 12.0 * s, (255, 255, 255), a);
+                    }
+                    let ink = if pen.shape_mode {
+                        (16, 16, 20)
+                    } else {
+                        (245, 245, 245)
+                    };
+                    draw_shape_glyph(pen, pen.shape, cx, cy, ink);
                 }
                 Action::Magnifier | Action::Eraser | Action::Clear | Action::Close => {
                     // Icon button; active eraser = filled accent,

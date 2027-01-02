@@ -90,7 +90,7 @@ windows-core = "0.60"
 windows-future = "0.1"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "thin"
 strip = true
 codegen-units = 1
