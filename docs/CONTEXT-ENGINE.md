@@ -3,7 +3,7 @@
 Select text anywhere in Windows — a link, an email, a phone
 number, coordinates, a file path, a snippet of code — and the
 notch offers the actions that make sense for it: open, compose,
-call, show a QR code, copy as Markdown, reveal in Explorer.
+call, show a QR code, reveal in Explorer.
 The Clipboard page understands the same kinds and offers the
 same actions per entry.
 
@@ -86,7 +86,7 @@ explicit click:
 - **Search the web** — offered for plain text only, never run
   automatically; opens a Google search for the (truncated)
   query.
-- **Copy / Copy as Markdown / Copy coordinates / …** — egui
+- **Copy / Copy coordinates / …** — egui
   clipboard write.
 - **Show QR code** — generated locally (`qrcode` crate, no
   network), rendered with the standard 4-module quiet zone.
@@ -157,7 +157,7 @@ Notes:
 - Excluded apps match process image names, case-insensitive,
   with or without `.exe` (e.g. `keepass.exe, 1password`).
 - Disabled action ids: `open`, `open-maps`, `open-google-maps`,
-  `compose`, `call`, `sms`, `copy`, `copy-markdown`,
+  `compose`, `call`, `sms`, `copy`,
   `copy-coords`, `copy-query`, `copy-file-uri`, `qr`, `reveal`,
   `search`. If every action for a selection is disabled, no
   card is shown.

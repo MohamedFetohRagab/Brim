@@ -565,10 +565,10 @@ mod tests {
     fn disabled_actions_are_filtered() {
         let c = classify("https://example.com/docs");
         let all = filtered_actions(&c, &[]);
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 3);
         let some = filtered_actions(&c, &["QR".to_string(), "search".to_string()]);
         assert!(some.iter().all(|a| a.id != "qr"));
-        assert_eq!(some.len(), 3);
+        assert_eq!(some.len(), 2);
         // Sensitive: nothing, whatever the settings.
         let s = classify("password: correcthorsebatterystaple");
         assert!(filtered_actions(&s, &[]).is_empty());
