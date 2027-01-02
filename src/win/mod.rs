@@ -21,6 +21,8 @@ mod media;
 #[cfg(windows)]
 mod notifications;
 #[cfg(windows)]
+mod quick_controls;
+#[cfg(windows)]
 mod shell;
 #[cfg(windows)]
 mod system;
@@ -38,6 +40,8 @@ pub use devices::*;
 pub use media::*;
 #[cfg(windows)]
 pub use notifications::*;
+#[cfg(windows)]
+pub use quick_controls::QuickBackend;
 #[cfg(windows)]
 pub use shell::*;
 #[cfg(windows)]
@@ -141,6 +145,27 @@ mod imp {
     }
     pub fn start_file_drag(_path: &std::path::Path) {}
     pub fn set_acrylic(_hwnd: isize, _enabled: bool) {}
+
+    /// Non-Windows stub: Quick Controls render disabled
+    /// with their unsupported note (Linux dev builds).
+    pub struct QuickBackend;
+    impl QuickBackend {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn read_volume(&mut self) -> Option<(f32, bool)> {
+            None
+        }
+        pub fn set_volume(&mut self, _percent: f32) -> bool {
+            false
+        }
+        pub fn read_brightness(&mut self) -> Option<f32> {
+            None
+        }
+        pub fn set_brightness(&mut self, _percent: f32) -> bool {
+            false
+        }
+    }
 }
 
 #[cfg(not(windows))]

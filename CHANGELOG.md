@@ -11,6 +11,10 @@ iteratively on a real Windows machine.
 - Water page and water reminder removed.
 - Notes: title and body inputs have equal top/bottom padding
   with the text vertically centered.
+- Settings: Quick controls with Windows volume and brightness
+  sliders (drag or scroll over the bar).
+- README rewritten around selection actions; installer
+  redesigned with a features step.
 
 ## 1.1.1 — 2027-01-02
 

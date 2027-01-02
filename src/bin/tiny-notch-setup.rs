@@ -97,7 +97,7 @@ fn cleanup_old_install() {
     }
 }
 
-// ---------- v20 professional installer wizard ----------
+// ---------- Installer wizard ----------
 // Multi-step setup explaining what Brim is, why it was
 // made, what it does, where it installs and which options are
 // on, with real progress while installing. Same self-contained
@@ -131,11 +131,6 @@ enum WorkMsg {
     Done(Result<String, String>),
 }
 
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(255, 181, 71);
-const INK: egui::Color32 = egui::Color32::from_rgb(15, 23, 42);
-const DIM: egui::Color32 = egui::Color32::from_rgb(71, 85, 105);
-const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(8, 12, 24);
-
 impl SetupApp {
     fn new(uninstall_mode: bool, ctx: &egui::Context) -> Self {
         let icon = image::load_from_memory(include_bytes!("../../assets/icon/icon-128.png"))
@@ -155,7 +150,7 @@ impl SetupApp {
         Self {
             uninstall_mode,
             step: Step::Welcome,
-            start_with_windows: true,
+            start_with_windows: false, // opt-in only: never autostart unless ticked
             start_menu_shortcut: true,
             launch_after: true,
             progress: 0.0,
@@ -247,45 +242,162 @@ impl SetupApp {
     }
 }
 
+// Brim's own design tokens (theme.rs "classic" dark palette +
+// the default Sky accent from config.rs), mirrored here because
+// the setup binary is self-contained and does not link the app.
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(56, 189, 248);
+const ON_ACCENT: egui::Color32 = egui::Color32::from_rgb(8, 20, 30);
+const BG: egui::Color32 = egui::Color32::from_rgb(11, 12, 15);
+const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(16, 18, 23);
+const CARD: egui::Color32 = egui::Color32::from_rgb(27, 29, 36);
+const CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(46, 49, 59);
+const INK: egui::Color32 = egui::Color32::from_rgb(248, 248, 248);
+const DIM: egui::Color32 = egui::Color32::from_rgb(172, 176, 186);
+const FAINT: egui::Color32 = egui::Color32::from_rgb(132, 137, 148);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(255, 99, 88);
+const SUCCESS: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
+
 fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(22.0).strong().color(INK));
-    ui.add_space(6.0);
+    ui.label(egui::RichText::new(text).size(24.0).strong().color(INK));
+    ui.add_space(8.0);
 }
 fn body(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(13.5).color(DIM));
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 }
-fn feature_row(ui: &mut egui::Ui, title: &str, desc: &str) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("●").size(9.0).color(ACCENT));
-        ui.vertical(|ui| {
-            ui.label(egui::RichText::new(title).size(13.5).strong().color(INK));
-            ui.label(egui::RichText::new(desc).size(12.0).color(DIM));
+fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(14.0)
+        .inner_margin(egui::Margin::same(14))
+}
+
+/// One feature tile. Fixed height so the 2x3 grid can never
+/// overlap or push the footer out of the window.
+fn feature_card(ui: &mut egui::Ui, width: f32, glyph: &str, title: &str, desc: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 92.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            card_frame().show(ui, |ui| {
+                ui.set_width(width - 28.0);
+                ui.set_height(64.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(glyph).size(15.0).color(ACCENT));
+                    ui.label(egui::RichText::new(title).size(13.5).strong().color(INK));
+                });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(desc).size(12.0).color(DIM));
+            });
+        },
+    );
+}
+
+/// A small drawn preview of the notch itself: the collapsed
+/// pill at the top of the screen, clock inside, accent dot.
+fn notch_preview(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 96.0), egui::Sense::hover());
+    let painter = ui.painter();
+    // Faint "desktop" panel behind the pill.
+    painter.rect_filled(rect, 14.0, CARD);
+    painter.rect_stroke(
+        rect,
+        14.0,
+        egui::Stroke::new(1.0_f32, CARD_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    // The pill, flush to the top edge like the real notch.
+    let pill = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 24.0),
+        egui::vec2(210.0, 48.0),
+    );
+    painter.rect_filled(pill, 24.0, egui::Color32::BLACK);
+    painter.rect_stroke(
+        pill,
+        24.0,
+        egui::Stroke::new(1.0_f32, CARD_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    painter.circle_filled(egui::pos2(pill.left() + 26.0, pill.center().y), 5.0, ACCENT);
+    painter.text(
+        pill.center(),
+        egui::Align2::CENTER_CENTER,
+        "9:41",
+        egui::FontId::proportional(17.0),
+        INK,
+    );
+    // Equalizer bars on the right of the pill.
+    for (i, h) in [8.0_f32, 14.0, 10.0].iter().enumerate() {
+        let x = pill.right() - 38.0 + i as f32 * 9.0;
+        let bar = egui::Rect::from_center_size(egui::pos2(x, pill.center().y), egui::vec2(4.0, *h));
+        painter.rect_filled(bar, 2.0, ACCENT);
+    }
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 20.0),
+        egui::Align2::CENTER_CENTER,
+        "Hover the pill and it springs open — move away and it shrinks back.",
+        egui::FontId::proportional(12.0),
+        FAINT,
+    );
+    ui.add_space(14.0);
+}
+
+fn fact_chip(ui: &mut egui::Ui, width: f32, title: &str, desc: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 62.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            card_frame().show(ui, |ui| {
+                ui.set_width(width - 28.0);
+                ui.set_height(34.0);
+                ui.label(egui::RichText::new(title).size(13.0).strong().color(ACCENT));
+                ui.label(egui::RichText::new(desc).size(11.5).color(DIM));
+            });
+        },
+    );
+}
+
+/// One install option: checkbox + title + plain explanation,
+/// inside its own card so each choice reads as a unit.
+fn option_row(ui: &mut egui::Ui, value: &mut bool, title: &str, desc: &str) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.checkbox(value, "")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(title).size(13.5).strong().color(INK));
+                ui.label(egui::RichText::new(desc).size(12.0).color(DIM));
+            });
         });
     });
-    ui.add_space(7.0);
+    ui.add_space(10.0);
 }
+
 fn primary_button(ui: &mut egui::Ui, label: &str) -> bool {
     ui.add_sized(
-        [150.0, 40.0],
+        [156.0, 42.0],
         egui::Button::new(
             egui::RichText::new(label)
                 .size(14.0)
                 .strong()
-                .color(egui::Color32::WHITE),
+                .color(ON_ACCENT),
         )
-        .fill(egui::Color32::from_rgb(2, 132, 199))
-        .corner_radius(10.0),
+        .fill(ACCENT)
+        .corner_radius(11.0),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
     .clicked()
 }
 fn ghost_button(ui: &mut egui::Ui, label: &str) -> bool {
     ui.add_sized(
-        [110.0, 40.0],
+        [110.0, 42.0],
         egui::Button::new(egui::RichText::new(label).size(14.0).color(DIM))
-            .fill(egui::Color32::TRANSPARENT)
-            .corner_radius(10.0),
+            .fill(CARD)
+            .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
+            .corner_radius(11.0),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
     .clicked()
@@ -294,56 +406,147 @@ fn ghost_button(ui: &mut egui::Ui, label: &str) -> bool {
 impl eframe::App for SetupApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_work(ctx);
-        // Sidebar: brand + step list.
+        // Dark visuals so checkboxes / progress / separators
+        // match the Brim theme instead of egui's default light.
+        ctx.set_visuals(egui::Visuals {
+            dark_mode: true,
+            override_text_color: Some(INK),
+            panel_fill: BG,
+            window_fill: BG,
+            faint_bg_color: CARD,
+            extreme_bg_color: BG,
+            hyperlink_color: ACCENT,
+            selection: egui::style::Selection {
+                bg_fill: ACCENT.gamma_multiply(0.35),
+                stroke: egui::Stroke::new(1.0_f32, ACCENT),
+            },
+            widgets: egui::style::Widgets {
+                noninteractive: egui::style::WidgetVisuals {
+                    bg_fill: CARD,
+                    weak_bg_fill: CARD,
+                    bg_stroke: egui::Stroke::new(1.0_f32, CARD_BORDER),
+                    fg_stroke: egui::Stroke::new(1.0_f32, DIM),
+                    corner_radius: egui::CornerRadius::same(8),
+                    expansion: 0.0,
+                },
+                inactive: egui::style::WidgetVisuals {
+                    bg_fill: CARD,
+                    weak_bg_fill: CARD,
+                    bg_stroke: egui::Stroke::new(1.0_f32, CARD_BORDER),
+                    fg_stroke: egui::Stroke::new(1.0_f32, INK),
+                    corner_radius: egui::CornerRadius::same(8),
+                    expansion: 0.0,
+                },
+                hovered: egui::style::WidgetVisuals {
+                    bg_fill: egui::Color32::from_rgb(38, 41, 50),
+                    weak_bg_fill: egui::Color32::from_rgb(38, 41, 50),
+                    bg_stroke: egui::Stroke::new(1.0_f32, ACCENT),
+                    fg_stroke: egui::Stroke::new(1.0_f32, INK),
+                    corner_radius: egui::CornerRadius::same(8),
+                    expansion: 0.0,
+                },
+                active: egui::style::WidgetVisuals {
+                    bg_fill: ACCENT.gamma_multiply(0.4),
+                    weak_bg_fill: ACCENT.gamma_multiply(0.4),
+                    bg_stroke: egui::Stroke::new(1.0_f32, ACCENT),
+                    fg_stroke: egui::Stroke::new(1.0_f32, INK),
+                    corner_radius: egui::CornerRadius::same(8),
+                    expansion: 0.0,
+                },
+                open: egui::style::WidgetVisuals {
+                    bg_fill: CARD,
+                    weak_bg_fill: CARD,
+                    bg_stroke: egui::Stroke::new(1.0_f32, CARD_BORDER),
+                    fg_stroke: egui::Stroke::new(1.0_f32, INK),
+                    corner_radius: egui::CornerRadius::same(8),
+                    expansion: 0.0,
+                },
+            },
+            ..egui::Visuals::dark()
+        });
+
+        // Sidebar: brand + numbered step list.
         egui::SidePanel::left("setup-sidebar")
-            .exact_width(196.0)
+            .exact_width(208.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(SIDEBAR)
-                    .inner_margin(egui::Margin::same(20)),
+                    .inner_margin(egui::Margin::same(22)),
             )
             .show(ctx, |ui| {
                 if let Some(icon) = &self.icon {
-                    ui.image((icon.id(), egui::vec2(64.0, 64.0)));
+                    ui.image((icon.id(), egui::vec2(56.0, 56.0)));
                     ui.add_space(10.0);
                 }
                 ui.label(
                     egui::RichText::new("Brim")
-                        .size(20.0)
+                        .size(22.0)
                         .strong()
                         .color(egui::Color32::WHITE),
                 );
                 ui.label(
                     egui::RichText::new(format!("Version {VERSION}"))
                         .size(11.5)
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                        .color(FAINT),
                 );
-                ui.add_space(26.0);
-                for (label, step) in self.steps() {
+                ui.add_space(30.0);
+                let steps = self.steps();
+                let current = steps.iter().position(|(_, s)| *s == self.step).unwrap_or(0);
+                for (i, (label, step)) in steps.iter().enumerate() {
                     let active = *step == self.step;
+                    let done = i < current;
                     ui.horizontal(|ui| {
-                        let dot = if active {
-                            ACCENT
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        if active {
+                            painter.circle_filled(rect.center(), 11.0, ACCENT);
+                        } else if done {
+                            painter.circle_filled(rect.center(), 11.0, ACCENT.gamma_multiply(0.3));
                         } else {
-                            egui::Color32::from_rgb(71, 85, 105)
+                            painter.circle_stroke(
+                                rect.center(),
+                                10.5,
+                                egui::Stroke::new(1.0_f32, CARD_BORDER),
+                            );
+                        }
+                        let mark = if done {
+                            "✓".to_string()
+                        } else {
+                            format!("{}", i + 1)
                         };
-                        ui.label(egui::RichText::new("●").size(8.0).color(dot));
-                        ui.label(egui::RichText::new(*label).size(13.0).strong().color(
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            mark,
+                            egui::FontId::proportional(11.0),
                             if active {
-                                egui::Color32::WHITE
+                                ON_ACCENT
+                            } else if done {
+                                ACCENT
                             } else {
-                                egui::Color32::from_rgb(148, 163, 184)
+                                FAINT
+                            },
+                        );
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(*label).size(13.5).strong().color(
+                            if active {
+                                INK
+                            } else if done {
+                                DIM
+                            } else {
+                                FAINT
                             },
                         ));
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(14.0);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.label(
                         egui::RichText::new("Free and open source\nMIT License")
                             .size(11.0)
-                            .color(egui::Color32::from_rgb(100, 116, 139)),
+                            .color(FAINT),
                     );
                 });
             });
@@ -351,11 +554,11 @@ impl eframe::App for SetupApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(248, 250, 252))
+                    .fill(BG)
                     .inner_margin(egui::Margin::same(28)),
             )
             .show(ctx, |ui| {
-                let content_h = ui.available_height() - 56.0;
+                let content_h = ui.available_height() - 62.0;
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), content_h),
                     egui::Layout::top_down(egui::Align::Min),
@@ -363,62 +566,175 @@ impl eframe::App for SetupApp {
                         Step::Welcome => {
                             if self.uninstall_mode {
                                 heading(ui, "Uninstall Brim");
-                                body(ui, "This removes Brim from your PC: the program, its Start Menu shortcut, its entry in Windows Settings > Apps, and its settings.");
-                                body(ui, "Your files are not touched. Anything you dropped into the Shelf was only a temporary copy and is removed with the settings.");
+                                body(ui, "This removes Brim from your PC: the program, its Start Menu shortcut, its entry in Windows Settings > Apps, its start-with-Windows entry if you enabled one, and its settings.");
+                                body(ui, "Your own files are not touched. Anything you dropped into the Shelf was only a temporary copy and is removed with the settings.");
+                                body(ui, "Nothing happens until you click Uninstall below.");
                             } else {
                                 heading(ui, "Welcome to Brim");
-                                body(ui, "Brim is a small, customizable notch that lives at the top of your Windows screen. Hover it and it springs open with your music, notifications, devices and tools — move away and it shrinks back to a tiny pill with the clock.");
-                                body(ui, "It was made because Windows spreads these things across the taskbar, Action Center, Bluetooth settings and a dozen apps. Brim puts them in one light place that is always one hover away, runs quietly in the background, and uses very little memory.");
-                                body(ui, "Setup takes under a minute and needs no admin rights.");
+                                body(ui, "Brim is a small, customizable notch that lives at the top of your Windows screen — one hover away from your music, notifications, clipboard and tools, then gone again. It replaces a dozen trips to the taskbar, Action Center and Settings with one light pill that uses very little memory.");
+                                notch_preview(ui);
+                                let w = (ui.available_width() - 20.0) / 3.0;
+                                ui.horizontal(|ui| {
+                                    fact_chip(ui, w, "No admin rights", "Installs for your user only");
+                                    ui.add_space(10.0);
+                                    fact_chip(ui, w, "Under a minute", "Three short steps");
+                                    ui.add_space(10.0);
+                                    fact_chip(ui, w, "Clean uninstall", "Windows Settings > Apps");
+                                });
                             }
                         }
                         Step::Features => {
                             heading(ui, "Everything in one hover");
-                            feature_row(ui, "Music", "Control whatever is playing — YouTube, Spotify, any app — with cover art, seek bar and animated beats.");
-                            feature_row(ui, "Notifications", "Windows notifications with real app icons; click one to open its app, dismiss syncs with Action Center.");
-                            feature_row(ui, "Devices, Pen, Shelf, Apps", "Bluetooth battery levels, draw on your screen, a drag-and-drop file shelf, and one-click program shortcuts.");
-                            feature_row(ui, "Timer, HUDs", "Pomodoro and stopwatch, volume / brightness / caps-lock popups.");
-                            feature_row(ui, "Yours to customize", "Six styles, accent colors, your own idle GIF, choose which pages show and how big the notch is.");
+                            body(ui, "Select text anywhere, copy something, or just hover the pill — Brim meets you where you already are:");
+                            let w = (ui.available_width() - 10.0) / 2.0;
+                            let rows: [[(&str, &str, &str); 2]; 3] = [
+                                [
+                                    ("●", "Selection actions", "Select a link, email, phone, address or path — Brim offers open, compose, call, Maps or a QR code."),
+                                    ("●", "Smart Clipboard", "Copies are understood, not just stored, with privacy controls and excluded apps."),
+                                ],
+                                [
+                                    ("●", "Capsule", "Save open windows (and Chrome tabs, if allowed) and restore the whole workspace in one click."),
+                                    ("●", "Pen", "Draw on screen: freehand plus square, circle, triangle, line and arrow shapes."),
+                                ],
+                                [
+                                    ("●", "Notes, Camera & Music", "Quick Notes, a camera peek, and control of whatever is playing, with cover art and seek bar."),
+                                    ("●", "And the everyday bits", "Notifications, Bluetooth battery, timer, HUDs, shelf and shortcuts — reorder, restyle, switch off."),
+                                ],
+                            ];
+                            for row in rows {
+                                ui.horizontal(|ui| {
+                                    feature_card(ui, w, row[0].0, row[0].1, row[0].2);
+                                    ui.add_space(10.0);
+                                    feature_card(ui, w, row[1].0, row[1].1, row[1].2);
+                                });
+                                ui.add_space(10.0);
+                            }
                         }
                         Step::Options => {
                             heading(ui, "Install options");
-                            body(ui, &format!("Brim will be installed to:\n{}", install_dir().display()));
-                            ui.add_space(4.0);
-                            ui.checkbox(&mut self.start_with_windows, "Start Brim with Windows")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            ui.label(
+                                egui::RichText::new("INSTALL LOCATION")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(FAINT),
+                            );
                             ui.add_space(6.0);
-                            ui.checkbox(&mut self.start_menu_shortcut, "Create a Start Menu shortcut")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            ui.add_space(6.0);
-                            ui.checkbox(&mut self.launch_after, "Launch Brim when setup finishes")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new(install_dir().display().to_string())
+                                        .size(13.0)
+                                        .monospace()
+                                        .color(INK),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new("Your user folder only — no admin rights, no background services, settings kept in your AppData folder.")
+                                        .size(12.0)
+                                        .color(DIM),
+                                );
+                            });
                             ui.add_space(14.0);
-                            body(ui, "It installs only for your user account, registers in Windows Settings > Apps for clean uninstall, and keeps settings in your AppData folder. No admin rights, no background services, no network access.");
+                            option_row(
+                                ui,
+                                &mut self.start_with_windows,
+                                "Start Brim with Windows",
+                                "Off by default. Brim only starts with Windows if you tick this — you can change it later in Brim's Settings.",
+                            );
+                            option_row(
+                                ui,
+                                &mut self.start_menu_shortcut,
+                                "Create a Start Menu shortcut",
+                                "Adds Brim to the Start Menu so you can launch it like any other program.",
+                            );
+                            option_row(
+                                ui,
+                                &mut self.launch_after,
+                                "Launch Brim when setup finishes",
+                                "Opens Brim right away so you can hover the pill and try it.",
+                            );
                         }
                         Step::Installing => {
-                            heading(ui, if self.uninstall_mode { "Removing Brim…" } else { "Installing Brim…" });
-                            ui.add_space(10.0);
+                            heading(
+                                ui,
+                                if self.uninstall_mode {
+                                    "Removing Brim…"
+                                } else {
+                                    "Installing Brim…"
+                                },
+                            );
+                            ui.add_space(18.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}%",
+                                    (self.progress * 100.0).round() as i32
+                                ))
+                                .size(40.0)
+                                .strong()
+                                .color(ACCENT),
+                            );
+                            ui.add_space(12.0);
                             ui.add(
                                 egui::ProgressBar::new(self.progress)
                                     .desired_width(ui.available_width())
-                                    .corner_radius(8.0)
+                                    .desired_height(12.0)
+                                    .corner_radius(6.0)
                                     .fill(ACCENT),
                             );
-                            ui.add_space(10.0);
+                            ui.add_space(14.0);
                             body(ui, &self.progress_label.clone());
+                            body(ui, "Please keep this window open — it only takes a few seconds.");
                         }
                         Step::Finish => {
                             if let Some(err) = &self.error {
                                 heading(ui, "Something went wrong");
-                                body(ui, err);
-                                body(ui, "Nothing was half-installed on purpose: try again, and if it keeps failing, run the portable brim.exe instead — it needs no installation.");
+                                ui.label(egui::RichText::new(err).size(13.5).color(DANGER));
+                                ui.add_space(10.0);
+                                body(ui, "Try running setup again. If it keeps failing, the portable brim.exe needs no installation at all.");
                             } else if self.uninstall_mode {
                                 heading(ui, "Brim removed");
                                 body(ui, &self.status.clone());
+                                body(ui, "The program, shortcut, Windows entry and settings are gone. Thanks for trying Brim.");
                             } else {
+                                // Accent check medallion.
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(52.0, 52.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(rect.center(), 25.0, ACCENT);
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "✓",
+                                    egui::FontId::proportional(26.0),
+                                    ON_ACCENT,
+                                );
+                                ui.add_space(14.0);
                                 heading(ui, "You're all set");
                                 body(ui, &self.status.clone());
-                                body(ui, "Hover the pill at the top-center of your screen to open it. Right-click it to hide it away, and use the tray icon for Settings or Quit. To uninstall later, use Windows Settings > Apps > Brim.");
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for line in [
+                                        "Hover the pill at the top-center of your screen to open Brim.",
+                                        "Select text in any app and watch the notch offer the right action.",
+                                        "Right-click the pill to hide it; the tray icon has Settings and Quit.",
+                                        "To uninstall later: Windows Settings > Apps > Brim.",
+                                    ] {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("●")
+                                                    .size(8.0)
+                                                    .color(SUCCESS),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(line)
+                                                    .size(12.5)
+                                                    .color(DIM),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                });
                             }
                         }
                     },
@@ -426,7 +742,7 @@ impl eframe::App for SetupApp {
 
                 // Footer navigation.
                 ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     match self.step {
                         Step::Welcome => {
@@ -438,7 +754,7 @@ impl eframe::App for SetupApp {
                                     if primary_button(ui, "Uninstall") {
                                         self.start_work();
                                     }
-                                } else if primary_button(ui, "Next") {
+                                } else if primary_button(ui, "See features") {
                                     self.step = Step::Features;
                                 }
                             });
@@ -448,7 +764,7 @@ impl eframe::App for SetupApp {
                                 self.step = Step::Welcome;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if primary_button(ui, "Next") {
+                                if primary_button(ui, "Install options") {
                                     self.step = Step::Options;
                                 }
                             });
@@ -458,7 +774,7 @@ impl eframe::App for SetupApp {
                                 self.step = Step::Features;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if primary_button(ui, "Install") {
+                                if primary_button(ui, "Install Brim") {
                                     self.start_work();
                                 }
                             });
@@ -745,7 +1061,7 @@ fn main() -> eframe::Result {
             } else {
                 "Install Brim"
             })
-            .with_inner_size([680.0, 480.0])
+            .with_inner_size([780.0, 540.0])
             .with_resizable(false)
             .with_icon(app_icon()),
         ..Default::default()

@@ -20,6 +20,7 @@ mod magnifier_overlay;
 mod pages;
 mod pen_overlay;
 mod persist;
+mod quick_controls;
 mod state;
 mod theme;
 mod win;

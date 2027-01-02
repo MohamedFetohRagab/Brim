@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::icons;
 use crate::pages::Page;
+use crate::quick_controls::{self, ControlState};
 use crate::state::ClipCmd;
 use crate::theme;
 use eframe::egui;
@@ -18,6 +19,12 @@ pub fn ui(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width() - 8.0);
+
+            // Quick Controls (volume + brightness) sit at
+            // the very top: the two system sliders people
+            // reach for most, without leaving the notch.
+            quick_controls_section(ui, accent);
+            ui.add_space(theme::SPACE_MD);
 
             theme::label(ui, theme::section("Pages"));
             ui.add_space(3.0);
@@ -754,6 +761,307 @@ pub fn ui(
     changed
 }
 
+/// Top-of-Settings volume + brightness sliders.
+///
+/// Reads happen once when Settings opens (detected by a
+/// gap since this section last rendered — it only renders
+/// while Settings is the open page) and once after a
+/// change settles. No polling while the page sits open;
+/// the cached values render instantly on reopen.
+fn quick_controls_section(ui: &mut egui::Ui, accent: egui::Color32) {
+    let ctx = ui.ctx().clone();
+    let now = ui.input(|i| i.time);
+    let seen_id = egui::Id::new("brim-quick-controls-last-seen");
+    let last_seen: Option<f64> = ctx.data_mut(|d| d.get_temp(seen_id));
+    if last_seen.is_none_or(|last| now - last > 0.75) {
+        quick_controls::refresh(&ctx);
+    }
+    ctx.data_mut(|d| d.insert_temp(seen_id, now));
+
+    let state = quick_controls::snapshot(&ctx);
+
+    theme::label(ui, theme::section("Quick controls"));
+    ui.add_space(7.0);
+    theme::card_frame().show(ui, |ui| {
+        let volume_icon = match state.volume {
+            ControlState::Ready { muted: true, .. } => icons::MUTE,
+            _ => icons::VOLUME,
+        };
+        let out = quick_slider_row(
+            ui,
+            accent,
+            volume_icon,
+            "Volume",
+            state.volume,
+            "No output device found.",
+        );
+        apply_quick_out(ui, out, true);
+        ui.add_space(2.0);
+        let out = quick_slider_row(
+            ui,
+            accent,
+            icons::BRIGHTNESS,
+            "Brightness",
+            state.brightness,
+            "Brightness isn't available on this display.",
+        );
+        apply_quick_out(ui, out, false);
+    });
+}
+
+/// What one slider row wants done this frame.
+struct QuickSliderOut {
+    set_to: Option<f32>,
+    /// Drag/click ended: read the actual value back now.
+    confirm_now: bool,
+    /// Scroll/key step: read back once the burst settles.
+    confirm_after_settle: bool,
+}
+
+fn apply_quick_out(ui: &mut egui::Ui, out: QuickSliderOut, is_volume: bool) {
+    let ctx = ui.ctx().clone();
+    if let Some(percent) = out.set_to {
+        if is_volume {
+            quick_controls::set_volume(&ctx, percent);
+        } else {
+            quick_controls::set_brightness(&ctx, percent);
+        }
+    }
+    let settle_id = egui::Id::new(("brim-quick-settle", is_volume));
+    if out.confirm_now {
+        ctx.data_mut(|d| d.insert_temp(settle_id, None::<f64>));
+        if is_volume {
+            quick_controls::confirm_volume(&ctx);
+        } else {
+            quick_controls::confirm_brightness(&ctx);
+        }
+    } else if out.confirm_after_settle {
+        // (Re)arm the settle timer; a continuous scroll
+        // burst keeps pushing the single read-back out.
+        let now = ui.input(|i| i.time);
+        ctx.data_mut(|d| d.insert_temp(settle_id, Some(now)));
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    } else {
+        let armed: Option<f64> = ctx.data_mut(|d| d.get_temp(settle_id)).flatten();
+        if let Some(since) = armed {
+            if ui.input(|i| i.time) - since >= 0.45 {
+                ctx.data_mut(|d| d.insert_temp(settle_id, None::<f64>));
+                if is_volume {
+                    quick_controls::confirm_volume(&ctx);
+                } else {
+                    quick_controls::confirm_brightness(&ctx);
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+/// One shadcn-style slider row: icon beside a clean bar
+/// (muted track, accent fill, white thumb) with the
+/// percent at the end. Drag or click on the bar, scroll
+/// while hovering it (the Settings page itself does not
+/// scroll then), or focus it and use arrow keys.
+/// Unsupported hardware renders the same row disabled
+/// with an explanatory note underneath.
+fn quick_slider_row(
+    ui: &mut egui::Ui,
+    accent: egui::Color32,
+    icon: icons::Icon,
+    name: &str,
+    state: ControlState,
+    unsupported_note: &str,
+) -> QuickSliderOut {
+    let mut out = QuickSliderOut {
+        set_to: None,
+        confirm_now: false,
+        confirm_after_settle: false,
+    };
+    let enabled = state.is_ready();
+    let percent = state.percent().unwrap_or(0.0);
+
+    let row_w = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(row_w, 36.0), egui::Sense::hover());
+    let track = egui::Rect::from_min_max(
+        egui::pos2(row_rect.min.x + 30.0, row_rect.center().y - 3.0),
+        egui::pos2(row_rect.max.x - 48.0, row_rect.center().y + 3.0),
+    );
+    // Generous hit area: the whole row height, so the bar
+    // is easy to grab and to hover-scroll.
+    let hit = egui::Rect::from_min_max(
+        egui::pos2(track.min.x - 6.0, row_rect.min.y),
+        egui::pos2(track.max.x + 6.0, row_rect.max.y),
+    );
+    let resp = ui.interact(
+        hit,
+        ui.id().with(("quick-slider", name)),
+        if enabled {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let resp = if enabled { theme::pointer(resp) } else { resp };
+    let (hover, _press) = theme::interaction(ui, &resp);
+    let active = enabled && (resp.hovered() || resp.dragged() || resp.has_focus());
+
+    if enabled {
+        // Scroll over the bar adjusts it instead of
+        // scrolling Settings: claim the delta before the
+        // surrounding ScrollArea (which reads it after its
+        // content) can use it. Raw delta = one step per
+        // wheel notch, proportional for trackpads; zeroing
+        // the smooth delta each hovered frame also stops
+        // the smoothed remainder from scrolling the page.
+        if resp.hovered() {
+            let raw_y = ui.input(|i| i.raw_scroll_delta.y);
+            if raw_y != 0.0 {
+                ui.ctx().input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+                let next = quick_controls::apply_scroll(percent, raw_y);
+                if (next - percent).abs() >= 0.01 {
+                    out.set_to = Some(next);
+                    out.confirm_after_settle = true;
+                }
+            } else if ui.input(|i| i.smooth_scroll_delta.y) != 0.0 {
+                ui.ctx().input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+            }
+        }
+        // Drag / click-to-position.
+        if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let next = quick_controls::percent_from_track_x(pos.x, track.min.x, track.width());
+                if (next - percent).abs() >= 0.05 {
+                    out.set_to = Some(next);
+                }
+            }
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            out.confirm_now = true;
+        }
+        // Keyboard: arrows step like the wheel, Home/End
+        // jump to the ends.
+        if resp.has_focus() {
+            let step = ui.input(|i| {
+                if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp) {
+                    Some(quick_controls::SCROLL_PERCENT_PER_NOTCH)
+                } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown)
+                {
+                    Some(-quick_controls::SCROLL_PERCENT_PER_NOTCH)
+                } else if i.key_pressed(egui::Key::Home) {
+                    Some(-100.0)
+                } else if i.key_pressed(egui::Key::End) {
+                    Some(100.0)
+                } else {
+                    None
+                }
+            });
+            if let Some(step) = step {
+                let next = quick_controls::clamp_percent(percent + step);
+                if (next - percent).abs() >= 0.01 {
+                    out.set_to = Some(next);
+                    out.confirm_after_settle = true;
+                }
+            }
+        }
+    }
+
+    // Icon beside the bar.
+    let icon_color = if enabled {
+        accent
+    } else {
+        theme::text_faint().gamma_multiply(0.7)
+    };
+    icons::draw(
+        ui.painter(),
+        egui::pos2(row_rect.min.x + 10.0, row_rect.center().y),
+        icon,
+        theme::ICON_LG,
+        icon_color,
+    );
+
+    // Track + accent fill.
+    let shown = out.set_to.unwrap_or(percent);
+    let thumb_x = track.min.x + shown / 100.0 * track.width();
+    let track_fill = theme::card_hover().gamma_multiply(1.6);
+    ui.painter().rect_filled(track, 3.0, track_fill);
+    if shown > 0.0 {
+        let fill = egui::Rect::from_min_max(track.min, egui::pos2(thumb_x, track.max.y));
+        ui.painter().rect_filled(
+            fill,
+            3.0,
+            if enabled {
+                accent
+            } else {
+                theme::text_faint().gamma_multiply(0.45)
+            },
+        );
+    }
+
+    // Thumb: white, accent rim, soft shadow; grows a
+    // touch and gains a halo on hover/drag/focus.
+    let thumb_center = egui::pos2(thumb_x, row_rect.center().y);
+    if active {
+        ui.painter().circle_filled(
+            thumb_center,
+            13.0,
+            accent.gamma_multiply(0.16 + hover * 0.08),
+        );
+    }
+    let thumb_r = if resp.dragged() { 9.0 } else { 8.0 };
+    ui.painter().circle_filled(
+        thumb_center + egui::vec2(0.0, 1.0),
+        thumb_r,
+        egui::Color32::from_black_alpha(48),
+    );
+    ui.painter().circle_filled(
+        thumb_center,
+        thumb_r,
+        if enabled {
+            egui::Color32::WHITE
+        } else {
+            theme::text_faint().gamma_multiply(0.55)
+        },
+    );
+    ui.painter().circle_stroke(
+        thumb_center,
+        thumb_r,
+        egui::Stroke::new(1.5_f32, if enabled { accent } else { theme::border() }),
+    );
+    theme::focus_ring(ui.painter(), hit, 10.0, &resp, accent);
+
+    // Percent at the end of the bar.
+    let value_text = match state {
+        ControlState::Loading => "…".to_string(),
+        ControlState::Unsupported => "—".to_string(),
+        ControlState::Ready { .. } => format!("{}%", shown.round() as i64),
+    };
+    ui.painter().text(
+        egui::pos2(row_rect.max.x, row_rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        value_text,
+        egui::FontId::proportional(theme::TYPE_DIM),
+        if enabled {
+            theme::text_dim()
+        } else {
+            theme::text_faint()
+        },
+    );
+
+    let accessible = name.to_owned();
+    resp.widget_info(|| egui::WidgetInfo::slider(enabled, shown as f64, accessible.clone()));
+
+    if state == ControlState::Unsupported {
+        theme::label(ui, theme::faint(unsupported_note));
+        ui.add_space(2.0);
+    }
+    out
+}
+
 /// Settings label for a page (nav labels differ for two).
 fn page_settings_label(page: Page) -> &'static str {
     match page {
@@ -1193,5 +1501,161 @@ mod tests {
         assert!(y_of("Music") < y_of("Notifications"));
         assert!(y_of("Notifications") < y_of("Capsule"));
         assert!(y_of("Capsule") < y_of("Devices"));
+    }
+
+    /// Render one quick slider row headless for `frames`
+    /// (time advancing), returning the last frame's output
+    /// and every text drawn in it.
+    fn run_quick_row(
+        ctx: &egui::Context,
+        state: ControlState,
+        frames: Vec<Vec<egui::Event>>,
+    ) -> (QuickSliderOut, Vec<String>) {
+        let accent = egui::Color32::from_rgb(56, 189, 248);
+        let captured = std::cell::RefCell::new(None);
+        let mut texts = Vec::new();
+        for (i, events) in frames.into_iter().enumerate() {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(404.0, 120.0),
+                    )),
+                    time: Some(i as f64 * 0.016),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.set_max_size(egui::vec2(404.0, 120.0));
+                            let row = quick_slider_row(
+                                ui,
+                                accent,
+                                icons::VOLUME,
+                                "Volume",
+                                state,
+                                "No output device found.",
+                            );
+                            *captured.borrow_mut() = Some(row);
+                        });
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        (captured.into_inner().expect("row rendered"), texts)
+    }
+
+    #[test]
+    fn quick_slider_ready_shows_percent() {
+        let ctx = egui::Context::default();
+        let state = ControlState::Ready {
+            percent: 65.0,
+            muted: false,
+        };
+        let (out, texts) = run_quick_row(&ctx, state, vec![vec![]]);
+        assert!(out.set_to.is_none());
+        assert!(texts.iter().any(|t| t == "65%"), "{texts:?}");
+    }
+
+    #[test]
+    fn quick_slider_unsupported_is_disabled_with_note() {
+        let ctx = egui::Context::default();
+        // Scrolling a disabled row must not produce a set.
+        let hover = egui::pos2(200.0, 18.0);
+        let (out, texts) = run_quick_row(
+            &ctx,
+            ControlState::Unsupported,
+            vec![
+                vec![egui::Event::PointerMoved(hover)],
+                vec![
+                    egui::Event::PointerMoved(hover),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, 1.0),
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+            ],
+        );
+        assert!(out.set_to.is_none());
+        assert!(
+            texts.iter().any(|t| t == "No output device found."),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn quick_slider_scroll_over_bar_steps_two_percent() {
+        let ctx = egui::Context::default();
+        let state = ControlState::Ready {
+            percent: 65.0,
+            muted: false,
+        };
+        let hover = egui::pos2(200.0, 18.0);
+        let wheel = |delta_y: f32| {
+            vec![
+                egui::Event::PointerMoved(hover),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, delta_y),
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        // Wheel up one notch: +2%, confirm after settle.
+        let (out, _) = run_quick_row(
+            &ctx,
+            state,
+            vec![vec![egui::Event::PointerMoved(hover)], wheel(1.0)],
+        );
+        assert_eq!(out.set_to, Some(67.0));
+        assert!(out.confirm_after_settle);
+        assert!(!out.confirm_now);
+        // Wheel down one notch: -2%.
+        let ctx = egui::Context::default();
+        let (out, _) = run_quick_row(
+            &ctx,
+            state,
+            vec![vec![egui::Event::PointerMoved(hover)], wheel(-1.0)],
+        );
+        assert_eq!(out.set_to, Some(63.0));
+    }
+
+    #[test]
+    fn quick_slider_click_on_bar_jumps_and_confirms() {
+        let ctx = egui::Context::default();
+        let state = ControlState::Ready {
+            percent: 20.0,
+            muted: false,
+        };
+        // Track spans x 30..=356 at this width; x for 80%
+        // is 30 + 0.8 * 326 = 290.8.
+        let pos = egui::pos2(290.8, 18.0);
+        let button = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (out, _) = run_quick_row(
+            &ctx,
+            state,
+            vec![
+                vec![egui::Event::PointerMoved(pos), button(true)],
+                vec![button(false)],
+            ],
+        );
+        let set_to = out.set_to.expect("click sets a value");
+        assert!((set_to - 80.0).abs() < 0.5, "set_to={set_to}");
+        assert!(out.confirm_now);
     }
 }
