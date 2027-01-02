@@ -60,6 +60,7 @@ pub struct NotchApp {
     smoke_idx: usize,
     smoke_page_at: Option<Instant>,
     smoke_marker_done: bool,
+    smoke_shot_pending: Option<String>,
     force_open_until: Option<Instant>,
     hidden: bool,
     peek: Option<(Peek, Instant)>,
@@ -406,6 +407,7 @@ impl NotchApp {
             smoke_idx: 0,
             smoke_page_at: None,
             smoke_marker_done: false,
+            smoke_shot_pending: None,
             force_open_until: None,
             hidden: false,
             peek: None,
@@ -1291,6 +1293,35 @@ impl eframe::App for NotchApp {
             }
         }
         self.drain_channels(ctx);
+        // Smoke self-screenshots: egui renders the real
+        // notch (context stages included) and saves PNGs
+        // into BRIM_SMOKE_DIR, which CI uploads with the
+        // markers. Smoke-only; never runs in normal use.
+        if self.smoke_start.is_some() {
+            let events = ctx.input(|i| i.events.clone());
+            for event in events {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    if let (Some(dir), Some(name)) =
+                        (&self.smoke_dir, self.smoke_shot_pending.take())
+                    {
+                        let [w, h] = image.size;
+                        let mut rgba = Vec::with_capacity(w * h * 4);
+                        for px in &image.pixels {
+                            rgba.extend_from_slice(&px.to_array());
+                        }
+                        let mut png = Vec::new();
+                        use image::ImageEncoder;
+                        if image::codecs::png::PngEncoder::new(&mut png)
+                            .write_image(&rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8)
+                            .is_ok()
+                        {
+                            let _ = std::fs::create_dir_all(dir);
+                            let _ = std::fs::write(dir.join(name), png);
+                        }
+                    }
+                }
+            }
+        }
         // CI smoke mode (BRIM_SMOKE=1): force expanded and
         // cycle every page 1.4s so windows-latest screenshots
         // show real pages; exit after one full cycle.
@@ -1379,6 +1410,11 @@ impl eframe::App for NotchApp {
                         let name = format!("{:02}-{}.ready", self.smoke_idx, label);
                         let _ = std::fs::create_dir_all(dir);
                         let _ = std::fs::write(dir.join(name), "ready");
+                        self.smoke_shot_pending =
+                            Some(format!("{:02}-{}.png", self.smoke_idx, label));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                            egui::UserData::default(),
+                        ));
                     }
                 }
                 if at.elapsed() >= Duration::from_millis(4000) {
