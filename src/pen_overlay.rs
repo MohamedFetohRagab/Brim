@@ -1296,89 +1296,231 @@ mod imp {
         }
     }
 
+    /// Distance from point to segment (float coords).
+    fn seg_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (((px - a.0) * dx + (py - a.1) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (px - (a.0 + dx * t)).hypot(py - (a.1 + dy * t))
+    }
+
+    /// Clean anti-aliased vector stroke (2 Jan 2027: shapes
+    /// looked cheap/pixelated). One pass over the bbox using
+    /// true distance-to-path coverage — no stamp scalloping,
+    /// no integer-snapped centers, round joins/caps for free
+    /// (distance to a polyline). Edge pixels get exact
+    /// coverage alpha, so diagonals and curves stay smooth.
+    unsafe fn stroke_path(
+        pen: &mut Pen,
+        pts: &[(f32, f32)],
+        closed: bool,
+        half: f32,
+        c: (u8, u8, u8),
+        a: u8,
+    ) {
+        if pts.is_empty() {
+            return;
+        }
+        let pad = half + 1.5;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in pts {
+            x0 = x0.min(p.0);
+            y0 = y0.min(p.1);
+            x1 = x1.max(p.0);
+            y1 = y1.max(p.1);
+        }
+        let (ix0, iy0) = (
+            ((x0 - pad).floor() as i32).max(0),
+            ((y0 - pad).floor() as i32).max(0),
+        );
+        let (ix1, iy1) = (
+            ((x1 + pad).ceil() as i32).min(pen.w - 1),
+            ((y1 + pad).ceil() as i32).min(pen.h - 1),
+        );
+        let nseg = if closed && pts.len() > 2 {
+            pts.len()
+        } else {
+            pts.len().saturating_sub(1)
+        };
+        for y in iy0..=iy1 {
+            for x in ix0..=ix1 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = if nseg == 0 {
+                    (px - pts[0].0).hypot(py - pts[0].1)
+                } else {
+                    (0..nseg)
+                        .map(|i| seg_dist(px, py, pts[i], pts[(i + 1) % pts.len()]))
+                        .fold(f32::MAX, f32::min)
+                };
+                let coverage = (half + 0.5 - d).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    put(pen, x, y, c.0, c.1, c.2, (a as f32 * coverage) as u8);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased ellipse outline via implicit-distance
+    /// approximation (|f-1| / |grad f|), same coverage rule
+    /// as `stroke_path` so circles match the other shapes.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn stroke_ellipse(
+        pen: &mut Pen,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        half: f32,
+        c: (u8, u8, u8),
+        a: u8,
+    ) {
+        if rx < 0.5 || ry < 0.5 {
+            return;
+        }
+        let pad = half + 1.5;
+        let ix0 = ((cx - rx - pad).floor() as i32).max(0);
+        let iy0 = ((cy - ry - pad).floor() as i32).max(0);
+        let ix1 = ((cx + rx + pad).ceil() as i32).min(pen.w - 1);
+        let iy1 = ((cy + ry + pad).ceil() as i32).min(pen.h - 1);
+        for y in iy0..=iy1 {
+            for x in ix0..=ix1 {
+                let (qx, qy) = ((x as f32 + 0.5 - cx) / rx, (y as f32 + 0.5 - cy) / ry);
+                let l = qx.hypot(qy);
+                let d = if l < 1e-4 {
+                    rx.min(ry)
+                } else {
+                    let grad = ((qx / (rx * l)).powi(2) + (qy / (ry * l)).powi(2)).sqrt();
+                    (l - 1.0).abs() / grad.max(1e-4)
+                };
+                let coverage = (half + 0.5 - d).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    put(pen, x, y, c.0, c.1, c.2, (a as f32 * coverage) as u8);
+                }
+            }
+        }
+    }
+
     unsafe fn segment(pen: &mut Pen, from: (i32, i32), to: (i32, i32)) {
-        let dist = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32);
-        let spacing = (stroke_radius(pen) * 0.4).max(1.0);
-        let steps = (dist / spacing).ceil().max(1.0) as i32;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let x = (from.0 as f32 + (to.0 - from.0) as f32 * t).round() as i32;
-            let y = (from.1 as f32 + (to.1 - from.1) as f32 * t).round() as i32;
-            stamp(pen, x, y);
+        if pen.eraser || pen.erase_drag {
+            // Eraser keeps the stamp walk (footprint erase).
+            let dist = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32);
+            let spacing = (stroke_radius(pen) * 0.4).max(1.0);
+            let steps = (dist / spacing).ceil().max(1.0) as i32;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = (from.0 as f32 + (to.0 - from.0) as f32 * t).round() as i32;
+                let y = (from.1 as f32 + (to.1 - from.1) as f32 * t).round() as i32;
+                stamp(pen, x, y);
+            }
+        } else {
+            let half = (pen.width * pen.scale / 2.0).max(1.0);
+            stroke_path(
+                pen,
+                &[(from.0 as f32, from.1 as f32), (to.0 as f32, to.1 as f32)],
+                false,
+                half,
+                COLORS[pen.color],
+                255,
+            );
         }
     }
 
     /// Thin explicit-color line for toolbar/bar glyphs (the
     /// canvas stamp would use the current pen color/width).
-    unsafe fn line_thin(pen: &mut Pen, from: (i32, i32), to: (i32, i32), c: (u8, u8, u8), a: u8) {
-        let dist = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32);
-        let steps = (dist / 1.5).ceil().max(1.0) as i32;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let x = (from.0 as f32 + (to.0 - from.0) as f32 * t).round() as i32;
-            let y = (from.1 as f32 + (to.1 - from.1) as f32 * t).round() as i32;
-            fill_circle(pen, x, y, 1.15 * pen.scale, c, a);
-        }
+    /// Lucide-weight stroke (~1.9 logical px) via stroke_path.
+    unsafe fn line_thin(pen: &mut Pen, from: (f32, f32), to: (f32, f32), c: (u8, u8, u8), a: u8) {
+        stroke_path(pen, &[from, to], false, 0.95 * pen.scale, c, a);
     }
 
-    /// Small manually-drawn shape glyph for the Shapes slot and
-    /// the picker bar buttons (~22 logical px box).
+    /// Shape glyph for the Shapes slot and picker bar
+    /// (~22 logical px box), Lucide-style clean outline:
+    /// float coords, one anti-aliased path per glyph with
+    /// round joins (2 Jan 2027: integer stamp glyphs looked
+    /// cheap/pixelated).
     unsafe fn draw_shape_glyph(pen: &mut Pen, shape: Shape, cx: i32, cy: i32, ink: (u8, u8, u8)) {
         let s = pen.scale;
-        let hw = (11.0 * s) as i32; // half width
-        let hh = (9.0 * s) as i32; // half height
+        let (cx, cy) = (cx as f32, cy as f32);
+        let hw = 10.5 * s;
+        let hh = 8.5 * s;
+        let half = 0.95 * s;
         match shape {
             Shape::Square => {
-                let r = (9.0 * s) as i32;
-                let pts = [
-                    (cx - r, cy - r),
-                    (cx + r, cy - r),
-                    (cx + r, cy + r),
-                    (cx - r, cy + r),
-                ];
-                for i in 0..4 {
-                    line_thin(pen, pts[i], pts[(i + 1) % 4], ink, 255);
-                }
+                let r = 8.5 * s;
+                stroke_path(
+                    pen,
+                    &[
+                        (cx - r, cy - r),
+                        (cx + r, cy - r),
+                        (cx + r, cy + r),
+                        (cx - r, cy + r),
+                    ],
+                    true,
+                    half,
+                    ink,
+                    255,
+                );
             }
             Shape::Rectangle => {
-                let pts = [
-                    (cx - hw, cy - hh),
-                    (cx + hw, cy - hh),
-                    (cx + hw, cy + hh),
-                    (cx - hw, cy + hh),
-                ];
-                for i in 0..4 {
-                    line_thin(pen, pts[i], pts[(i + 1) % 4], ink, 255);
-                }
+                stroke_path(
+                    pen,
+                    &[
+                        (cx - hw, cy - hh),
+                        (cx + hw, cy - hh),
+                        (cx + hw, cy + hh),
+                        (cx - hw, cy + hh),
+                    ],
+                    true,
+                    half,
+                    ink,
+                    255,
+                );
             }
-            Shape::Circle => ring_w(pen, cx, cy, 9.5 * s, 1.15 * s, ink, 255),
+            Shape::Circle => stroke_ellipse(pen, cx, cy, 9.0 * s, 9.0 * s, half, ink, 255),
             Shape::Triangle => {
-                let pts = [(cx, cy - hh - 1), (cx + hw, cy + hh), (cx - hw, cy + hh)];
-                for i in 0..3 {
-                    line_thin(pen, pts[i], pts[(i + 1) % 3], ink, 255);
-                }
+                stroke_path(
+                    pen,
+                    &[
+                        (cx, cy - hh - 0.5 * s),
+                        (cx + hw, cy + hh),
+                        (cx - hw, cy + hh),
+                    ],
+                    true,
+                    half,
+                    ink,
+                    255,
+                );
             }
             Shape::Line => line_thin(pen, (cx - hw, cy + hh), (cx + hw, cy - hh), ink, 255),
             Shape::Arrow => {
                 let tip = (cx + hw, cy - hh);
-                line_thin(pen, (cx - hw, cy + hh), tip, ink, 255);
-                let head = (7.0 * s) as i32;
-                line_thin(pen, tip, (tip.0 - head, tip.1), ink, 255);
+                let head = 7.0 * s;
+                // One path: shaft + both head wings, round join at tip.
+                stroke_path(
+                    pen,
+                    &[(cx - hw, cy + hh), tip, (tip.0 - head, tip.1)],
+                    false,
+                    half,
+                    ink,
+                    255,
+                );
                 line_thin(pen, tip, (tip.0, tip.1 + head), ink, 255);
             }
         }
     }
 
     /// Draw a shape outline from drag start to current point in
-    /// the current color/width; returns the dirty bbox. Uses
-    /// the stamp/segment primitives with the eraser forced off.
+    /// the current color/width; returns the dirty bbox. Single
+    /// anti-aliased path per shape (stroke_path/stroke_ellipse)
+    /// with the eraser forced off.
     unsafe fn draw_shape(pen: &mut Pen, shape: Shape, from: (i32, i32), to: (i32, i32)) -> RECT {
         let (was_eraser, was_erase_drag) = (pen.eraser, pen.erase_drag);
         pen.eraser = false;
         pen.erase_drag = false;
         let pad = stroke_radius(pen) as i32 + 3;
-        // Square forces equal sides, extending in the drag
-        // direction from the start corner.
         let to = if shape == Shape::Square {
             let side = (to.0 - from.0).abs().max((to.1 - from.1).abs());
             let sx = if to.0 >= from.0 { 1 } else { -1 };
@@ -1395,68 +1537,77 @@ mod imp {
             right: x1 + pad,
             bottom: y1 + pad,
         };
+        let half = (pen.width * pen.scale / 2.0).max(1.0);
+        let c = COLORS[pen.color];
+        let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
         match shape {
             Shape::Square | Shape::Rectangle => {
-                let pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
-                for i in 0..4 {
-                    segment(pen, pts[i], pts[(i + 1) % 4]);
-                }
+                stroke_path(
+                    pen,
+                    &[(fx0, fy0), (fx1, fy0), (fx1, fy1), (fx0, fy1)],
+                    true,
+                    half,
+                    c,
+                    255,
+                );
             }
             Shape::Circle => {
-                // Ellipse inscribed in the drag rect, parametric
-                // segments (a true circle when the drag is square).
-                let (cx, cy) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
-                let (rx, ry) = ((x1 - x0) as f32 / 2.0, (y1 - y0) as f32 / 2.0);
+                let (cx, cy) = ((fx0 + fx1) / 2.0, (fy0 + fy1) / 2.0);
+                let (rx, ry) = ((fx1 - fx0) / 2.0, (fy1 - fy0) / 2.0);
                 if rx < 1.0 || ry < 1.0 {
                     segment(pen, from, to);
                 } else {
-                    let spacing = (stroke_radius(pen) * 0.8).max(2.0);
-                    let steps = (((rx + ry) * std::f32::consts::PI) / spacing)
-                        .ceil()
-                        .clamp(24.0, 720.0) as i32;
-                    let pt = |i: i32| {
-                        let a = i as f32 / steps as f32 * std::f32::consts::TAU;
-                        (
-                            (cx + rx * a.cos()).round() as i32,
-                            (cy + ry * a.sin()).round() as i32,
-                        )
-                    };
-                    for i in 0..steps {
-                        segment(pen, pt(i), pt(i + 1));
-                    }
+                    stroke_ellipse(pen, cx, cy, rx, ry, half, c, 255);
                 }
             }
             Shape::Triangle => {
-                // Apex top-center, base along the bottom edge.
-                let pts = [((x0 + x1) / 2, y0), (x1, y1), (x0, y1)];
-                for i in 0..3 {
-                    segment(pen, pts[i], pts[(i + 1) % 3]);
-                }
+                stroke_path(
+                    pen,
+                    &[((fx0 + fx1) / 2.0, fy0), (fx1, fy1), (fx0, fy1)],
+                    true,
+                    half,
+                    c,
+                    255,
+                );
             }
             Shape::Line => segment(pen, from, to),
             Shape::Arrow => {
-                segment(pen, from, to);
                 let dist = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32);
                 if dist > 4.0 {
                     let ang = ((to.1 - from.1) as f32).atan2((to.0 - from.0) as f32);
                     let head = (dist * 0.28).clamp(14.0 * pen.scale, 56.0 * pen.scale);
-                    for side in [-0.45f32, 0.45] {
+                    let wing = |side: f32| {
                         let a = ang + std::f32::consts::PI + side;
-                        let tip = (
-                            (to.0 as f32 + head * a.cos()).round() as i32,
-                            (to.1 as f32 + head * a.sin()).round() as i32,
-                        );
-                        segment(pen, to, tip);
+                        (to.0 as f32 + head * a.cos(), to.1 as f32 + head * a.sin())
+                    };
+                    let (w1, w2) = (wing(-0.45), wing(0.45));
+                    // Shaft + wings as paths sharing the tip.
+                    stroke_path(
+                        pen,
+                        &[
+                            (from.0 as f32, from.1 as f32),
+                            (to.0 as f32, to.1 as f32),
+                            w1,
+                        ],
+                        false,
+                        half,
+                        c,
+                        255,
+                    );
+                    stroke_path(pen, &[(to.0 as f32, to.1 as f32), w2], false, half, c, 255);
+                    for tip in [w1, w2] {
                         bbox = union_rect(
                             bbox,
                             RECT {
-                                left: tip.0 - pad,
-                                top: tip.1 - pad,
-                                right: tip.0 + pad,
-                                bottom: tip.1 + pad,
+                                left: tip.0 as i32 - pad,
+                                top: tip.1 as i32 - pad,
+                                right: tip.0 as i32 + pad,
+                                bottom: tip.1 as i32 + pad,
                             },
                         );
                     }
+                } else {
+                    segment(pen, from, to);
                 }
             }
         }

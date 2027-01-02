@@ -123,6 +123,13 @@ pub struct NotchApp {
     /// Last clipboard-refresh sent for a ClipboardChanged
     /// event (throttle; our own Copy actions also fire it).
     context_clip_refresh_at: Option<Instant>,
+    /// "Copied ✓" feedback deadline (2 Jan 2027): a fresh
+    /// clipboard capture briefly swaps the collapsed clock
+    /// for Copied, centered like the selection actions.
+    /// Never set for sensitive/opt-out copies (those never
+    /// enter the capture pipeline / classify Sensitive),
+    /// and selection actions take precedence.
+    copied_until: Option<Instant>,
     notes: pages::notes::NotesState,
     cam: CameraState,
     cam_rx: Receiver<CameraState>,
@@ -450,6 +457,7 @@ impl NotchApp {
             context_pending: None,
             context_card: None,
             context_clip_refresh_at: None,
+            copied_until: None,
             notes: pages::notes::NotesState::default(),
             cam: CameraState::default(),
             cam_rx,
@@ -1006,6 +1014,31 @@ impl NotchApp {
             latest_clip = Some(c);
         }
         if let Some(c) = latest_clip {
+            // Copied feedback: a genuinely new top item
+            // (id unseen in the previous snapshot — deletes,
+            // refreshes and the initial load never trigger)
+            // that is not sensitive. Opt-out/password-manager
+            // copies never reach this pipeline at all.
+            let fresh = self.clip.loaded
+                && c.items
+                    .first()
+                    .is_some_and(|top| !self.clip.items.iter().any(|old| old.id == top.id));
+            if fresh
+                && !self.expanded
+                && !self.hidden
+                && self.context_card.is_none()
+                && self.cfg.show_clipboard
+            {
+                let top = &c.items[0];
+                let sensitive = top.kind == crate::state::ClipKind::Text
+                    && crate::context::classify(&top.preview).kind
+                        == crate::context::ContextKind::Sensitive;
+                if !sensitive {
+                    self.copied_until = Some(Instant::now() + Duration::from_millis(1200));
+                    self.revealed = true;
+                    self.last_activity = Instant::now();
+                }
+            }
             self.clip = c;
         }
         let mut latest_cam = None;
@@ -1781,6 +1814,12 @@ impl eframe::App for NotchApp {
                 self.force_open_until = None;
             }
         }
+        if self
+            .copied_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.copied_until = None;
+        }
 
         // Auto-hide reveal zone: mouse touching the top-center edge
         // (within the collapsed pill's x-range, y <= 3px) slides
@@ -2183,6 +2222,9 @@ impl eframe::App for NotchApp {
         if let Some((_, until)) = &self.peek {
             consider(*until);
         }
+        if let Some(until) = self.copied_until {
+            consider(until);
+        }
         if let Some(card) = &self.context_card {
             consider(card.until);
             // Click-elsewhere sampling cadence, only while
@@ -2287,7 +2329,53 @@ impl NotchApp {
         // v13: a running timer/pomodoro/stopwatch takes the pill
         // center (MM:SS, accent, timer icon at its left); the
         // clock returns when nothing runs.
-        let timer_text = if self.cfg.show_timer {
+        // Copied feedback (2 Jan 2027): clock swaps to
+        // "Copied ✓" dead-center for ~1.2s, same place as
+        // the selection actions, then the clock returns.
+        let copied = self
+            .copied_until
+            .is_some_and(|until| Instant::now() < until);
+        if copied {
+            // Clean, justified dead-center BOTH axes: the
+            // check+label group is measured by its ink
+            // bounds (like the clock) so it sits exactly
+            // on the pill center horizontally and
+            // vertically. Copy and Cut both land here —
+            // both put a fresh item on the clipboard.
+            let font = egui::FontId::proportional(13.5);
+            let label = "Copied";
+            let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), theme::text());
+            let ink = galley
+                .rows
+                .first()
+                .map(|r| r.visuals.mesh_bounds)
+                .unwrap_or(egui::Rect::from_min_size(egui::Pos2::ZERO, galley.size()));
+            let check_w = 13.0;
+            let gap = 7.0;
+            let total = check_w + gap + ink.width();
+            let x0 = center.x - total / 2.0;
+            let cy = center.y;
+            let stroke = egui::Stroke::new(2.0_f32, theme::success_soft());
+            painter.line_segment(
+                [egui::pos2(x0, cy + 0.5), egui::pos2(x0 + 4.5, cy + 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(x0 + 4.5, cy + 5.0),
+                    egui::pos2(x0 + check_w, cy - 5.5),
+                ],
+                stroke,
+            );
+            painter.circle_filled(egui::pos2(x0 + 4.5, cy + 5.0), 1.0, theme::success_soft());
+            // Place galley so its ink center = pill center y,
+            // ink left = group left + check + gap.
+            let pos = egui::pos2(x0 + check_w + gap - ink.min.x, cy - ink.center().y);
+            painter.galley(pos, galley, theme::text());
+        }
+        let timer_text = if copied {
+            None
+        } else if self.cfg.show_timer {
             self.timer.pill_text()
         } else {
             None
@@ -2333,7 +2421,7 @@ impl NotchApp {
             );
         }
         let mut x = center.x - total_w / 2.0;
-        for (c, w) in cells {
+        for (c, w) in if copied { Vec::new() } else { cells } {
             let galley = painter.layout_no_wrap(c.to_string(), font.clone(), clock_color);
             let gx = x + (w - galley.size().x) / 2.0;
             let gy = center.y - ink_center_y;

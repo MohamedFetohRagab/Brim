@@ -296,7 +296,7 @@ pub fn ui(
     let mut pin_idx: Option<usize> = None;
     let mut expand_toggle_id: Option<String> = None;
     let mut action_click: Option<(String, ContextAction)> = None;
-    let mut qr_copy: Option<String> = None;
+    let mut qr_save: Option<Vec<Vec<bool>>> = None;
     let mut qr_close = false;
 
     egui::ScrollArea::vertical()
@@ -338,24 +338,37 @@ pub fn ui(
                 } else {
                     52.0
                 };
-                // Expanded height fits the wrapped action
-                // rows (4-5 actions wrap to two) plus an
-                // optional status line; QR view is taller.
+                // Expanded height fits the content EXACTLY
+                // (2 Jan 2027 user screenshot: a guessed
+                // 88px + status reserve left a huge empty
+                // gap under a one-row action bar, and the
+                // QR view reserved 252px for ~210px of
+                // content). Action rows are measured from
+                // real button widths at the card width;
+                // QR = 150px code + 6 gap + 32px buttons.
+                // +8 = area top offset (-2) + 10 bottom pad.
+                let has_message = page
+                    .message
+                    .as_ref()
+                    .is_some_and(|(mid, _, _)| mid == &item.id);
                 let card_h = if qr_open {
-                    base_h + 252.0
+                    // QR panel TOP-RIGHT inside the same card
+                    // (2 Jan 2027): 88px code + 6 gap + one
+                    // 28px icon row (save | X side by side)
+                    // + 8 top/bottom pad = 138 total, so the
+                    // card barely grows. Text narrows/wraps
+                    // beside the panel only while QR is open.
+                    138.0 + if has_message { 22.0 } else { 0.0 }
                 } else if expanded {
-                    let action_count = classified.as_ref().map_or(0, |c| {
-                        context_ui::filtered_actions(c, &cfg.context_disabled_actions).len()
+                    let actions = classified.as_ref().map_or_else(Vec::new, |c| {
+                        context_ui::filtered_actions(c, &cfg.context_disabled_actions)
                     });
-                    let mut extra = if action_count > 3 { 88.0 } else { 52.0 };
-                    if page
-                        .message
-                        .as_ref()
-                        .is_some_and(|(mid, _, _)| mid == &item.id)
-                    {
-                        extra += 20.0;
-                    }
-                    base_h + extra
+                    let content_h = if actions.is_empty() {
+                        16.0 // "All actions disabled" line
+                    } else {
+                        context_ui::action_buttons_height(ui, &actions, ui.available_width() - 24.0)
+                    };
+                    base_h + content_h + 8.0 + if has_message { 22.0 } else { 0.0 }
                 } else {
                     base_h
                 };
@@ -463,7 +476,14 @@ pub fn ui(
                 let text_rect = egui::Rect::from_min_max(
                     egui::pos2(rect.min.x + 60.0, rect.min.y + 7.0),
                     egui::pos2(
-                        rect.max.x - if classified.is_some() { 108.0 } else { 76.0 },
+                        rect.max.x
+                            - if qr_open {
+                                116.0 // QR panel (96) + pads: text wraps beside it
+                            } else if classified.is_some() {
+                                108.0
+                            } else {
+                                76.0
+                            },
                         rect.min.y + base_h - 5.0,
                     ),
                 );
@@ -506,13 +526,38 @@ pub fn ui(
                         );
                     } else if cfg.context_show_preview {
                         let preview = context_ui::preview_text(c, cfg.context_max_preview_len);
-                        theme::one_line(
-                            &mut text_ui,
-                            egui::RichText::new(crate::arabic::shape(&preview))
-                                .size(theme::TYPE_BODY)
-                                .color(theme::text()),
-                            text_rect.width(),
-                        );
+                        if qr_open {
+                            // Wrap INSIDE the narrowed text
+                            // rect (card minus QR panel): a
+                            // long URL has no spaces, so plain
+                            // Label::wrap let it run under the
+                            // QR. break_anywhere forces the
+                            // line to end at the panel edge and
+                            // continue fresh on the next line.
+                            let mut job = egui::text::LayoutJob::simple(
+                                crate::arabic::shape(&preview),
+                                egui::FontId::proportional(theme::TYPE_BODY),
+                                theme::text(),
+                                text_rect.width(),
+                            );
+                            job.wrap.break_anywhere = true;
+                            job.wrap.max_rows = 2;
+                            job.wrap.overflow_character = Some('…');
+                            let galley = text_ui.painter().layout_job(job);
+                            let (grect, _) = text_ui.allocate_exact_size(
+                                egui::vec2(text_rect.width(), galley.size().y),
+                                egui::Sense::hover(),
+                            );
+                            text_ui.painter().galley(grect.min, galley, theme::text());
+                        } else {
+                            theme::one_line(
+                                &mut text_ui,
+                                egui::RichText::new(crate::arabic::shape(&preview))
+                                    .size(theme::TYPE_BODY)
+                                    .color(theme::text()),
+                                text_rect.width(),
+                            );
+                        }
                     }
                 } else if item.kind != ClipKind::Image {
                     let mut preview = String::new();
@@ -544,11 +589,8 @@ pub fn ui(
                     );
                 }
 
-                // Expand chevron (smart text, non-sensitive):
-                // reveals contextual actions below the row.
-                // Card-body click still copies the entry back,
-                // exactly as before.
-                if classified.is_some() && !sensitive {
+                // Expand chevron (smart text, non-sensitive).
+                if classified.is_some() && !sensitive && !qr_open {
                     let chev_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.max.x - 84.0, main_cy),
                         egui::vec2(28.0, 28.0),
@@ -606,22 +648,49 @@ pub fn ui(
                         area_ui.spacing_mut().item_spacing.y = 6.0;
                         if qr_open {
                             if let Some((_, payload, matrix)) = &page.qr {
-                                area_ui.horizontal(|ui| {
-                                    let size = 168.0;
-                                    ui.add_space(((ui.available_width() - size) / 2.0).max(0.0));
-                                    context_ui::draw_qr(ui, matrix, size);
-                                });
-                                area_ui.horizontal(|ui| {
-                                    if theme::button(
-                                        ui,
-                                        "Copy payload",
-                                        theme::Btn::Secondary,
-                                        accent,
-                                        0.0,
-                                    ) {
-                                        qr_copy = Some(payload.clone());
+                                let _ = payload;
+                                // Actions ONE row left; QR panel
+                                // top-right absolute, card stays
+                                // compact (138px total).
+                                let panel_w = 96.0;
+                                let left_w = (area.width() - panel_w - 10.0).max(120.0);
+                                let actions =
+                                    context_ui::filtered_actions(c, &cfg.context_disabled_actions);
+                                area_ui.allocate_ui_with_layout(
+                                    egui::vec2(left_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        if let Some(action) =
+                                            context_ui::action_buttons(ui, &actions, accent)
+                                        {
+                                            action_click = Some((item.id.clone(), action));
+                                        }
+                                    },
+                                );
+                                let panel = egui::Rect::from_min_size(
+                                    egui::pos2(rect.max.x - 12.0 - panel_w, rect.min.y + 8.0),
+                                    egui::vec2(panel_w, 122.0),
+                                );
+                                let mut panel_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(panel)
+                                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                                );
+                                panel_ui.spacing_mut().item_spacing.y = 6.0;
+                                context_ui::draw_qr(&mut panel_ui, matrix, 88.0);
+                                // Icon-only Save | X side by side.
+                                panel_ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let bw = (panel_w - 8.0) / 2.0;
+                                    if qr_icon_button(ui, bw, true, accent)
+                                        .on_hover_text("Save QR")
+                                        .clicked()
+                                    {
+                                        qr_save = Some(matrix.clone());
                                     }
-                                    if theme::button(ui, "Close QR", theme::Btn::Ghost, accent, 0.0)
+                                    if qr_icon_button(ui, bw, false, accent)
+                                        .on_hover_text("Close")
+                                        .clicked()
                                     {
                                         qr_close = true;
                                     }
@@ -658,35 +727,47 @@ pub fn ui(
                     }
                 }
 
+                // Pin + trash hidden while QR panel owns
+                // the top-right corner (hover-only, no draw).
                 // Pin + trash on the right, pointer cursor,
                 // trash warms red on hover (notification style).
                 let pin_rect = egui::Rect::from_center_size(
                     egui::pos2(rect.max.x - 52.0, main_cy),
                     egui::vec2(28.0, 28.0),
                 );
-                let pin_resp = ui.interact(pin_rect, resp.id.with("pin"), egui::Sense::click());
+                let pin_resp = ui.interact(
+                    pin_rect,
+                    resp.id.with("pin"),
+                    if qr_open {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click()
+                    },
+                );
                 let pin_resp = theme::pointer(pin_resp);
                 let pin_hover = ui
                     .ctx()
                     .animate_bool(resp.id.with("pinh"), pin_resp.hovered());
-                if pinned || pin_hover > 0.01 {
+                if !qr_open && (pinned || pin_hover > 0.01) {
                     ui.painter().circle_filled(
                         pin_rect.center(),
                         13.0,
                         accent.gamma_multiply(0.12 + 0.12 * pin_hover),
                     );
                 }
-                icons::draw(
-                    ui.painter(),
-                    pin_rect.center(),
-                    icons::PIN,
-                    16.5,
-                    if pinned {
-                        accent
-                    } else {
-                        theme::text_faint().lerp_to_gamma(accent, pin_hover)
-                    },
-                );
+                if !qr_open {
+                    icons::draw(
+                        ui.painter(),
+                        pin_rect.center(),
+                        icons::PIN,
+                        16.5,
+                        if pinned {
+                            accent
+                        } else {
+                            theme::text_faint().lerp_to_gamma(accent, pin_hover)
+                        },
+                    );
+                }
                 if pin_resp.clicked() {
                     pin_idx = Some(item_idx);
                 }
@@ -695,25 +776,34 @@ pub fn ui(
                     egui::pos2(rect.max.x - 20.0, main_cy),
                     egui::vec2(28.0, 28.0),
                 );
-                let trash_resp =
-                    ui.interact(trash_rect, resp.id.with("trash"), egui::Sense::click());
+                let trash_resp = ui.interact(
+                    trash_rect,
+                    resp.id.with("trash"),
+                    if qr_open {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click()
+                    },
+                );
                 let trash_resp = theme::pointer(trash_resp);
                 let trash_hover = ui
                     .ctx()
                     .animate_bool(resp.id.with("trashh"), trash_resp.hovered());
-                icons::draw(
-                    ui.painter(),
-                    trash_rect.center(),
-                    icons::TRASH,
-                    16.5,
-                    theme::text_faint().lerp_to_gamma(theme::danger_soft(), trash_hover),
-                );
+                if !qr_open {
+                    icons::draw(
+                        ui.painter(),
+                        trash_rect.center(),
+                        icons::TRASH,
+                        16.5,
+                        theme::text_faint().lerp_to_gamma(theme::danger_soft(), trash_hover),
+                    );
+                }
                 if trash_resp.clicked() {
                     delete_id = Some(item.id.clone());
                 } else if pin_resp.clicked()
                     || expand_toggle_id.as_deref() == Some(item.id.as_str())
                     || action_click.as_ref().is_some_and(|(id, _)| id == &item.id)
-                    || qr_copy.is_some()
+                    || qr_save.is_some()
                     || qr_close
                 {
                     // A control inside the card handled the
@@ -744,10 +834,14 @@ pub fn ui(
     if qr_close {
         page.qr = None;
     }
-    if let Some(payload) = qr_copy {
-        ui.ctx().copy_text(payload);
+    if let Some(matrix) = qr_save {
+        // Same saver as the notch QR (PNG to Pictures\Brim).
+        let (text, is_error) = match crate::context::qr::save_qr_png(&matrix) {
+            Ok(_) => ("QR saved to Pictures\\Brim".to_string(), false),
+            Err(e) => (e, true),
+        };
         if let Some(id) = page.expanded_id.clone() {
-            page.message = Some((id, "Copied".to_string(), false));
+            page.message = Some((id, text, is_error));
         }
     }
     if let Some((id, action)) = action_click {
@@ -785,6 +879,50 @@ pub fn ui(
     } else if let Some(id) = use_id {
         let _ = cmd.send(ClipCmd::Use(id));
     }
+}
+
+/// Icon-only QR button (save/download or X), 28px tall.
+fn qr_icon_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    save: bool,
+    accent: egui::Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    let resp = theme::pointer(resp);
+    let hover = ui.ctx().animate_bool(resp.id.with("h"), resp.hovered());
+    let fill = if save {
+        accent.gamma_multiply(0.85 + 0.15 * hover)
+    } else {
+        theme::card_hover().gamma_multiply(0.6 + 0.4 * hover)
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    let c = rect.center();
+    if save {
+        // Download: arrow into a tray, clean strokes.
+        let col = egui::Color32::WHITE;
+        let st = egui::Stroke::new(1.8_f32, col);
+        ui.painter()
+            .line_segment([egui::pos2(c.x, c.y - 6.0), egui::pos2(c.x, c.y + 2.0)], st);
+        ui.painter().line_segment(
+            [egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 2.5)],
+            st,
+        );
+        ui.painter().line_segment(
+            [egui::pos2(c.x + 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 2.5)],
+            st,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x - 6.0, c.y + 6.0),
+                egui::pos2(c.x + 6.0, c.y + 6.0),
+            ],
+            st,
+        );
+    } else {
+        icons::draw(ui.painter(), c, icons::CLOSE, 15.0, theme::text_dim());
+    }
+    resp
 }
 
 #[cfg(test)]

@@ -87,12 +87,6 @@ pub fn actions_for(c: &Classified) -> Vec<ContextAction> {
             ));
             actions.push(copy("copy", "Copy link", value.to_string()));
             push_qr(&mut actions, value);
-            let host = c.detail.as_deref().unwrap_or("link");
-            actions.push(copy(
-                "copy-markdown",
-                "Copy as Markdown link",
-                format!("[{host}]({value})"),
-            ));
         }
         ContextKind::MapUrl => {
             actions.push(action(
@@ -184,17 +178,6 @@ pub fn actions_for(c: &Classified) -> Vec<ContextAction> {
         }
         ContextKind::Code => {
             actions.push(copy("copy", "Copy code", value.to_string()));
-            let lang = c
-                .detail
-                .as_deref()
-                .map(|d| d.to_ascii_lowercase())
-                .filter(|d| d != "code")
-                .unwrap_or_default();
-            actions.push(copy(
-                "copy-markdown",
-                "Copy as Markdown code block",
-                format!("```{lang}\n{value}\n```"),
-            ));
         }
         ContextKind::FilePath => {
             actions.push(action(

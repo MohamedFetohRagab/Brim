@@ -372,6 +372,49 @@ pub fn action_buttons(
     clicked
 }
 
+/// Exact width `action_button` will allocate (label +
+/// optional icon + padding), so callers can fit a card to
+/// the wrapped rows instead of reserving a guessed height
+/// (2 Jan 2027: the guessed 88px left a huge empty gap
+/// under one-row action bars in Smart Clipboard).
+fn action_button_width(ui: &egui::Ui, action: &ContextAction) -> f32 {
+    let font = egui::FontId::proportional(12.5);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(short_label(action).to_string(), font, theme::text())
+        .size()
+        .x;
+    let icon_w = if action_icon(action.icon).is_some() {
+        20.0
+    } else {
+        0.0
+    };
+    // 18px total padding keeps Open/Copy/QR code in one
+    // row beside the QR panel (2 Jan 2027 user feedback:
+    // never stack them in a column).
+    text_w + icon_w + 18.0
+}
+
+/// Height of the wrapped action-button rows at `width`
+/// (30px rows, 6px gaps — mirrors `action_buttons`).
+pub fn action_buttons_height(ui: &egui::Ui, actions: &[ContextAction], width: f32) -> f32 {
+    if actions.is_empty() {
+        return 0.0;
+    }
+    let mut rows = 1u32;
+    let mut x = 0.0f32;
+    for action in actions {
+        let w = action_button_width(ui, action);
+        if x > 0.0 && x + 6.0 + w > width {
+            rows += 1;
+            x = w;
+        } else {
+            x += if x > 0.0 { 6.0 } else { 0.0 } + w;
+        }
+    }
+    rows as f32 * 30.0 + (rows - 1) as f32 * 6.0
+}
+
 fn action_button(
     ui: &mut egui::Ui,
     action: &ContextAction,
@@ -380,14 +423,9 @@ fn action_button(
 ) -> bool {
     let label = short_label(action);
     let font = egui::FontId::proportional(12.5);
-    let text_w = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), theme::text())
-        .size()
-        .x;
     let icon = action_icon(action.icon);
     let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
-    let w = text_w + icon_w + 24.0;
+    let w = action_button_width(ui, action);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
     let resp = theme::pointer(resp).on_hover_text(action.label);
     let (hover, press) = theme::interaction(ui, &resp);

@@ -3,6 +3,15 @@
 All notable changes to Brim. Versions were built and tested
 iteratively on a real Windows machine.
 
+## 1.1.1 — 2027-01-02
+
+- Smart Clipboard: QR opens inside the same card on the right
+  with Save/X icon buttons; text wraps beside it; no empty
+  space; Markdown actions removed.
+- Copying or cutting briefly shows "Copied" centered in the
+  collapsed notch, replacing the clock.
+- Pen shapes redrawn with clean anti-aliased strokes.
+
 ## 1.1.0 — 2027-01-02
 
 - Context Engine: Smart Clipboard replaces the clipboard page,
