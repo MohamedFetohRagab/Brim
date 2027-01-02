@@ -1437,7 +1437,13 @@ impl eframe::App for NotchApp {
                 }
                 // Pen demo auto-closes after ~6s; dwell 7s so
                 // it closes itself before the cycle exits.
-                let dwell = if pen_stage { 7000 } else { 4000 };
+                let dwell = if pen_stage {
+                    7000
+                } else if context_stage.is_some() {
+                    2200
+                } else {
+                    4000
+                };
                 if at.elapsed() >= Duration::from_millis(dwell) {
                     self.smoke_idx += 1;
                     self.smoke_page_at = None;
@@ -1886,7 +1892,7 @@ impl eframe::App for NotchApp {
         // the one explicit exception (user tapped QR).
         let context_size: Option<(f32, f32)> = self.context_card.as_ref().map(|card| {
             if card.qr.is_some() {
-                (280.0, 320.0)
+                (280.0, 288.0)
             } else {
                 let w = match card.actions.len() {
                     0 | 1 => theme::COLLAPSED_W,
