@@ -18,6 +18,32 @@ use nav::{nav_key_action, nav_row, nav_target_index, NavAction};
 use peeks::Peek;
 use pill::{draw_pill, shoulder_w};
 
+/// Context worker settings signature:
+/// (selection, clipboard, debounce_ms, excluded_apps).
+type ContextSig = (bool, bool, u64, Vec<String>);
+
+/// Contextual card shown in the collapsed notch after a
+/// text selection (Context Engine Phase C). Holds the
+/// classified selection only while visible (~8s);
+/// `original` is cleared on creation — display uses the
+/// masked/truncated preview, actions use `normalized`.
+/// Sensitive selections never create a card.
+struct ContextCard {
+    classified: crate::context::Classified,
+    actions: Vec<crate::context::ContextAction>,
+    #[allow(dead_code)]
+    source_app: Option<String>,
+    until: Instant,
+    /// QR view: (payload, matrix) replacing the action row.
+    qr: Option<(String, Vec<Vec<bool>>)>,
+    /// Small status/error line ("Copied", failures);
+    /// bool = is_error.
+    message: Option<(String, bool)>,
+    /// Click-elsewhere dismissal: previous sampled primary
+    /// button state (only sampled while the card is up).
+    mouse_was_down: bool,
+}
+
 pub struct NotchApp {
     cfg: Config,
     page: Page,
@@ -73,6 +99,29 @@ pub struct NotchApp {
     clip_rx: Receiver<ClipState>,
     clip_cmd: Sender<ClipCmd>,
     clip_page: pages::clipboard::ClipPageState,
+    /// Context Engine worker (selection + clipboard-change
+    /// sources). None = fully stopped: no hooks, no
+    /// listener, no polling. Dropped/restarted by
+    /// `sync_context_worker` when settings change.
+    context_worker: Option<win::context::ContextWorker>,
+    /// Forwarded worker events (wake-on-event, like the
+    /// other channels) so a selection wakes collapsed idle
+    /// immediately instead of waiting for the 1s tick.
+    context_rx: Option<Receiver<win::context::ContextEvent>>,
+    /// Settings signature the running worker was started
+    /// with: (selection, clipboard, debounce_ms, excluded).
+    context_sig: Option<ContextSig>,
+    /// Non-urgent signature change (debounce/excluded-apps
+    /// edit) waiting to settle before a restart, so
+    /// dragging the debounce slider does not restart the
+    /// worker every frame. Enable/disable/pause changes
+    /// apply immediately instead.
+    context_pending: Option<(ContextSig, Instant)>,
+    /// Visible contextual card (selection actions), if any.
+    context_card: Option<ContextCard>,
+    /// Last clipboard-refresh sent for a ClipboardChanged
+    /// event (throttle; our own Copy actions also fire it).
+    context_clip_refresh_at: Option<Instant>,
     notes: pages::notes::NotesState,
     cam: CameraState,
     cam_rx: Receiver<CameraState>,
@@ -391,6 +440,14 @@ impl NotchApp {
             clip_rx,
             clip_cmd,
             clip_page: pages::clipboard::ClipPageState::default(),
+            // Started by sync_context_worker on the first
+            // frame (needs the egui Context for wake-ups).
+            context_worker: None,
+            context_rx: None,
+            context_sig: None,
+            context_pending: None,
+            context_card: None,
+            context_clip_refresh_at: None,
             notes: pages::notes::NotesState::default(),
             cam: CameraState::default(),
             cam_rx,
@@ -596,6 +653,170 @@ impl NotchApp {
             return;
         }
         self.peek = Some((peek, Instant::now() + Duration::from_secs_f32(secs)));
+    }
+
+    /// Context Engine worker lifecycle: start/stop/restart
+    /// to match settings. Disabled or paused = worker
+    /// dropped (hooks + listener removed, threads stopped)
+    /// in the same frame the setting changes — privacy
+    /// toggles never wait. Debounce/excluded-apps edits
+    /// settle for 600ms first so a slider drag does not
+    /// restart the worker per frame. A failed start is
+    /// remembered in the signature, so it is not retried
+    /// until a setting actually changes.
+    fn sync_context_worker(&mut self, ctx: &egui::Context) {
+        // Smoke cycle stays deterministic: no hooks in CI.
+        let (sel, clip) = if self.smoke_start.is_some() {
+            (false, false)
+        } else {
+            self.cfg.context_sources()
+        };
+        // Fast path without cloning the excluded list:
+        // this runs every frame.
+        if let Some(sig) = &self.context_sig {
+            if sig.0 == sel
+                && sig.1 == clip
+                && sig.2 == self.cfg.selection_debounce_ms
+                && sig.3 == self.cfg.context_excluded_apps
+            {
+                self.context_pending = None;
+                return;
+            }
+        }
+        let want = (
+            sel,
+            clip,
+            self.cfg.selection_debounce_ms,
+            self.cfg.context_excluded_apps.clone(),
+        );
+        let running_flags = self.context_sig.as_ref().map(|s| (s.0, s.1));
+        if running_flags == Some((sel, clip)) {
+            // Only debounce/excluded changed: settle first.
+            match &self.context_pending {
+                Some((sig, since)) if *sig == want => {
+                    let settle = Duration::from_millis(600);
+                    if since.elapsed() < settle {
+                        ctx.request_repaint_after(settle - since.elapsed());
+                        return;
+                    }
+                }
+                _ => {
+                    self.context_pending = Some((want, Instant::now()));
+                    ctx.request_repaint_after(Duration::from_millis(600));
+                    return;
+                }
+            }
+        }
+        self.context_pending = None;
+        // Stop the old worker before starting a new one:
+        // only one may run (hook callbacks use a static).
+        self.context_worker = None;
+        self.context_rx = None;
+        self.context_sig = Some(want.clone());
+        if !sel {
+            self.context_card = None;
+        }
+        if !sel && !clip {
+            return;
+        }
+        let Some(mut worker) =
+            win::context::ContextWorker::start(sel, clip, want.2, want.3.clone())
+        else {
+            crate::log::warn("context worker: start failed; will retry on settings change");
+            return;
+        };
+        // Wake-on-event forwarder (see wake_on): blocks on
+        // recv, forwards, repaints. Ends quietly when the
+        // worker is dropped and its channel closes.
+        let (_dummy_tx, dummy_rx) = channel();
+        let worker_rx = std::mem::replace(&mut worker.receiver, dummy_rx);
+        let (tx, rx) = sync_channel(8);
+        let wake_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok(ev) = worker_rx.recv() {
+                // Full queue: drop the event rather than
+                // queue selection text behind a busy UI.
+                let _ = tx.try_send(ev);
+                wake_ctx.request_repaint();
+            }
+        });
+        self.context_rx = Some(rx);
+        self.context_worker = Some(worker);
+    }
+
+    fn handle_context_event(&mut self, ev: win::context::ContextEvent) {
+        use win::context::ContextEvent;
+        match ev {
+            ContextEvent::ClipboardChanged => {
+                // Notify-only source: content stays with the
+                // existing clipboard pipeline (opt-out rules
+                // untouched). Just refresh the page data,
+                // throttled — our own Copy actions fire this
+                // too, which is how the new entry appears.
+                if self.cfg.smart_clipboard_enabled && self.cfg.show_clipboard {
+                    let due = self
+                        .context_clip_refresh_at
+                        .is_none_or(|at| at.elapsed() >= Duration::from_millis(750));
+                    if due {
+                        self.context_clip_refresh_at = Some(Instant::now());
+                        let _ = self.clip_cmd.send(ClipCmd::Refresh);
+                    }
+                }
+            }
+            ContextEvent::Selection { text, source_app } => {
+                if !self.cfg.contextual_notch_enabled
+                    || self.cfg.pause_context_monitoring
+                    || self.hidden
+                    || self.expanded
+                    || self.smoke_start.is_some()
+                {
+                    return;
+                }
+                if text.trim().chars().count() < self.cfg.context_min_selection_len {
+                    return;
+                }
+                let mut classified = crate::context::classify(&text);
+                // Sensitive: no card, no actions, no log —
+                // the selection is simply forgotten.
+                if classified.kind == crate::context::ContextKind::Sensitive {
+                    return;
+                }
+                // Never retain the raw selection beyond what
+                // actions need (`normalized`).
+                classified.original.clear();
+                classified.original.shrink_to_fit();
+                let actions = crate::context_ui::notch_actions(
+                    &classified,
+                    &self.cfg.context_disabled_actions,
+                );
+                if actions.is_empty() {
+                    return;
+                }
+                let until = Instant::now() + Duration::from_secs(8);
+                // Same content re-selected: refresh in place,
+                // no flicker/rebuild of the card.
+                if let Some(card) = &mut self.context_card {
+                    if card.classified.kind == classified.kind
+                        && card.classified.normalized == classified.normalized
+                    {
+                        card.actions = actions;
+                        card.until = until;
+                        return;
+                    }
+                }
+                self.context_card = Some(ContextCard {
+                    classified,
+                    actions,
+                    source_app,
+                    until,
+                    qr: None,
+                    message: None,
+                    mouse_was_down: win::primary_mouse_down(),
+                });
+                self.revealed = true;
+                self.last_activity = Instant::now();
+            }
+        }
     }
 
     /// Bounded(32) devices command channel: drop loudly,
@@ -870,6 +1091,17 @@ impl NotchApp {
                 }
             }
         }
+        // Context Engine events (non-blocking; the forwarder
+        // thread wakes us on arrival, no polling loop).
+        let mut context_events = Vec::new();
+        if let Some(rx) = &self.context_rx {
+            while let Ok(ev) = rx.try_recv() {
+                context_events.push(ev);
+            }
+        }
+        for ev in context_events {
+            self.handle_context_event(ev);
+        }
         if self.cfg.show_water && self.cfg.water_enabled {
             if Instant::now() >= self.water.next_due && !matches!(self.peek, Some((Peek::Water, _)))
             {
@@ -1071,36 +1303,80 @@ impl eframe::App for NotchApp {
             // matching the nav a fresh install shows.
             let mut pages = Page::DEFAULT_ORDER.to_vec();
             pages.push(Page::Settings);
-            if self.smoke_idx >= pages.len() {
+            // Context Engine smoke stages after the pages:
+            // inject classified selections into the real
+            // contextual card (collapsed pill, actions only)
+            // so CI screenshots show link/email/phone actions
+            // on real Windows. Smoke-only; normal use never
+            // fabricates a selection.
+            const SMOKE_CONTEXT: [(&str, &str); 4] = [
+                ("context-link", "https://github.com/MohamedFetohRagab/Brim"),
+                ("context-email", "someone@example.com"),
+                ("context-phone", "+20 100 123 4567"),
+                ("context-qr", "https://github.com/MohamedFetohRagab/Brim"),
+            ];
+            if self.smoke_idx >= pages.len() + SMOKE_CONTEXT.len() {
                 if let Some(dir) = &self.smoke_dir {
                     let _ = std::fs::write(dir.join("done.ready"), "done");
                 }
                 crate::log::info("smoke cycle complete; exiting");
                 std::process::exit(0);
             }
-            self.expanded = true;
+            let context_stage = self.smoke_idx.checked_sub(pages.len());
+            self.expanded = context_stage.is_none();
             self.revealed = true;
             self.manual_retract = false;
             self.hidden = false;
             self.peek = None;
             self.last_activity = Instant::now();
-            self.force_open_until = Some(Instant::now() + Duration::from_secs(5));
-            if self.page != pages[self.smoke_idx] || self.smoke_page_at.is_none() {
-                self.page = pages[self.smoke_idx];
+            self.force_open_until = if context_stage.is_none() {
+                Some(Instant::now() + Duration::from_secs(5))
+            } else {
+                None
+            };
+            if self.smoke_page_at.is_none()
+                || (context_stage.is_none() && self.page != pages[self.smoke_idx])
+            {
+                if let Some(stage) = context_stage {
+                    let (name, sample) = SMOKE_CONTEXT[stage];
+                    let mut classified = crate::context::classify(sample);
+                    classified.original.clear();
+                    let actions = crate::context_ui::notch_actions(&classified, &[]);
+                    crate::log::info(&format!("smoke {name}: {} actions", actions.len()));
+                    let qr = if name == "context-qr" {
+                        crate::context::qr::qr_matrix(sample)
+                            .ok()
+                            .map(|m| (sample.to_string(), m))
+                    } else {
+                        None
+                    };
+                    self.context_card = Some(ContextCard {
+                        classified,
+                        actions,
+                        source_app: None,
+                        until: Instant::now() + Duration::from_secs(30),
+                        qr,
+                        message: None,
+                        mouse_was_down: true,
+                    });
+                } else {
+                    self.context_card = None;
+                    self.page = pages[self.smoke_idx];
+                    crate::log::info(&format!("smoke page {}", pages[self.smoke_idx].label()));
+                }
                 self.page_changed_at = Instant::now();
                 self.smoke_page_at = Some(Instant::now());
                 self.smoke_marker_done = false;
-                crate::log::info(&format!("smoke page {}", pages[self.smoke_idx].label()));
             }
             if let Some(at) = self.smoke_page_at {
                 if !self.smoke_marker_done && at.elapsed() >= Duration::from_millis(1000) {
                     self.smoke_marker_done = true;
                     if let Some(dir) = &self.smoke_dir {
-                        let name = format!(
-                            "{:02}-{}.ready",
-                            self.smoke_idx,
-                            pages[self.smoke_idx].label().to_lowercase()
-                        );
+                        let label = match context_stage {
+                            Some(stage) => SMOKE_CONTEXT[stage].0.to_string(),
+                            None => pages[self.smoke_idx].label().to_lowercase(),
+                        };
+                        let name = format!("{:02}-{}.ready", self.smoke_idx, label);
                         let _ = std::fs::create_dir_all(dir);
                         let _ = std::fs::write(dir.join(name), "ready");
                     }
@@ -1184,6 +1460,9 @@ impl eframe::App for NotchApp {
             self.notif_icon_tex.clear();
             self.notif_icon_order.clear();
         }
+        // Context Engine worker follows settings (start /
+        // stop / restart; disabled or paused = dropped).
+        self.sync_context_worker(ctx);
         // Display/DPI robustness (audit W-1/W-2): re-center
         // on the primary display when the watcher/wndproc
         // reports a change, with a periodic metrics check as
@@ -1378,6 +1657,40 @@ impl eframe::App for NotchApp {
                 self.peek = None;
             }
         }
+        // Contextual card lifecycle: expand/hide/tool
+        // dismisses it; hovering pauses auto-dismiss;
+        // a fresh primary click outside the pill dismisses
+        // (sampled only while the card is up — the notch is
+        // click-through elsewhere, so egui cannot see it).
+        if self.context_card.is_some() {
+            let now = Instant::now();
+            let inside = self.cursor_inside(ctx);
+            let down = win::primary_mouse_down();
+            let mut dismiss = self.expanded || self.hidden || tool_active || !self.revealed;
+            let mut expired = false;
+            if let Some(card) = &mut self.context_card {
+                if inside {
+                    card.until = card.until.max(now + Duration::from_secs(2));
+                }
+                if down && !card.mouse_was_down && !inside {
+                    dismiss = true;
+                }
+                card.mouse_was_down = down;
+                if now >= card.until {
+                    dismiss = true;
+                    expired = true;
+                }
+            }
+            if dismiss {
+                self.context_card = None;
+                if expired && inside {
+                    // Fresh hover dwell before expanding, so
+                    // expiry under the cursor does not blow
+                    // the card straight into the pages.
+                    self.hover_since = None;
+                }
+            }
+        }
         if let Some(until) = self.force_open_until {
             if Instant::now() >= until {
                 self.force_open_until = None;
@@ -1441,11 +1754,19 @@ impl eframe::App for NotchApp {
         let nav_focused = ctx
             .memory(|m| m.focused())
             .is_some_and(|id| self.nav_ids.iter().any(|(_, nav_id)| *nav_id == id));
-        if self.smoke_start.is_some() {
+        if self.smoke_start.is_some() && self.context_card.is_none() {
             self.expanded = true;
             self.revealed = true;
-        } else if self.force_open_until.is_some() || (hovering && dwell_done && !self.esc_suppress)
+        } else if self.smoke_start.is_some() {
+            self.expanded = false;
+            self.revealed = true;
+        } else if self.force_open_until.is_some()
+            || (hovering && dwell_done && !self.esc_suppress && self.context_card.is_none())
         {
+            // Hover-dwell expand is suppressed while the
+            // contextual card is up: moving to its buttons
+            // must not blow it up into the pages. Tray /
+            // force-open still expands (and dismisses it).
             self.expanded = true;
         } else if !hovering && leave_done && !nav_focused {
             self.expanded = false;
@@ -1454,7 +1775,12 @@ impl eframe::App for NotchApp {
         // Auto-hide: any use (hover, expanded, peek, forced open)
         // keeps it down; idle past the delay retracts it upward.
         // Peeks therefore always show, then it retracts again.
-        if hovering || self.expanded || self.peek.is_some() || self.force_open_until.is_some() {
+        if hovering
+            || self.expanded
+            || self.peek.is_some()
+            || self.context_card.is_some()
+            || self.force_open_until.is_some()
+        {
             self.revealed = true;
             self.last_activity = Instant::now();
         } else if self.cfg.show_timer && self.timer.countdown_running() && !self.manual_retract {
@@ -1491,6 +1817,32 @@ impl eframe::App for NotchApp {
 
         // Target geometry for the current state.
         let peek_active = self.peek.is_some() && !self.expanded;
+        // Contextual card replaces the collapsed pill (and
+        // outranks a peek: it is interactive). QR mode is
+        // taller; normal height fits header + preview +
+        // one/two action rows + optional message.
+        let context_active = self.context_card.is_some() && !self.expanded;
+        // Actions-only pill (user, 2 Jan 2027): the notch
+        // does NOT drop down or show a preview/header. It
+        // keeps the collapsed height and only widens
+        // sideways enough for the action buttons. QR is
+        // the one explicit exception (user tapped QR).
+        let context_size: Option<(f32, f32)> = self.context_card.as_ref().map(|card| {
+            if card.qr.is_some() {
+                (280.0, 320.0)
+            } else {
+                let w = match card.actions.len() {
+                    0 | 1 => theme::COLLAPSED_W,
+                    _ => 216.0,
+                };
+                let h = if card.message.is_some() {
+                    theme::COLLAPSED_H + 18.0
+                } else {
+                    theme::COLLAPSED_H
+                };
+                (w, h)
+            }
+        });
         // v9 correction: the expanded notch is ONE fixed size
         // for every page (Settings sliders). Fit-content applies
         // to the NAV BUTTON only (active pill hugs icon+label),
@@ -1504,6 +1856,9 @@ impl eframe::App for NotchApp {
         );
         let (target_w, target_h, target_r) = if self.expanded {
             (page_w, page_h, theme::RADIUS_EXPANDED)
+        } else if context_active {
+            let (w, h) = context_size.unwrap_or((theme::COLLAPSED_W, theme::COLLAPSED_H));
+            (w, h, theme::RADIUS_COLLAPSED)
         } else if peek_active {
             let hud = self.peek.as_ref().map(|(p, _)| p.is_hud()).unwrap_or(false);
             if hud {
@@ -1545,7 +1900,7 @@ impl eframe::App for NotchApp {
         // Content opacity: Notchi's critically damped spring
         // (700/52.9, tau ~38ms) with fade-in delay after the
         // outline starts moving (30ms grow / 50ms shrink).
-        let content_target = if self.expanded || peek_active {
+        let content_target = if self.expanded || peek_active || context_active {
             1.0
         } else {
             0.0
@@ -1631,7 +1986,8 @@ impl eframe::App for NotchApp {
         let idle = win::idle_secs() >= self.cfg.mascot_idle_secs;
         let alpha = self.content_alpha.x.clamp(0.0, 1.0);
         let show_pages = self.expanded && alpha > 0.03;
-        let show_peek = peek_active && alpha > 0.03;
+        let show_context = context_active && alpha > 0.03;
+        let show_peek = peek_active && !context_active && alpha > 0.03;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -1658,7 +2014,7 @@ impl eframe::App for NotchApp {
                     shoulder_w(self.radius.x),
                     self.art_tint,
                 );
-                if show_pages || show_peek {
+                if show_pages || show_peek || show_context {
                     // Content fades in, dropping 6px into place.
                     let drop = (1.0 - alpha) * 6.0;
                     // Peeks lay out at their TARGET size, centered
@@ -1668,14 +2024,21 @@ impl eframe::App for NotchApp {
                     // text was cut). Padding is peek-specific —
                     // the page padding (16,12) left a 36px HUD
                     // only 12px of content height.
-                    let inner = if show_peek {
+                    let inner = if show_peek || show_context {
                         egui::Rect::from_center_size(
                             rect.center() + egui::vec2(0.0, drop),
-                            egui::vec2(target_w - 36.0, target_h - 16.0),
+                            egui::vec2(target_w - 16.0, target_h - 8.0),
                         )
                     } else {
-                        rect.shrink2(egui::vec2(theme::PAD, 16.0))
-                            .translate(egui::vec2(0.0, drop))
+                        // Pages: small bottom padding so the
+                        // nav sits close to the bottom edge
+                        // (8px, not touching) instead of
+                        // floating with dead space below it.
+                        egui::Rect::from_min_max(
+                            rect.min + egui::vec2(theme::PAD, 12.0),
+                            rect.max - egui::vec2(theme::PAD, 8.0),
+                        )
+                        .translate(egui::vec2(0.0, drop))
                     };
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
@@ -1683,13 +2046,15 @@ impl eframe::App for NotchApp {
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     child.set_opacity(alpha);
-                    child.set_clip_rect(if show_peek {
+                    child.set_clip_rect(if show_peek || show_context {
                         rect
                     } else {
                         inner.intersect(rect)
                     });
                     if show_pages {
                         self.pages_ui(&mut child, accent, ctx);
+                    } else if show_context {
+                        self.context_card_ui(&mut child, accent);
                     } else {
                         self.peek_ui(&mut child, accent);
                     }
@@ -1733,6 +2098,12 @@ impl eframe::App for NotchApp {
         if let Some((_, until)) = &self.peek {
             consider(*until);
         }
+        if let Some(card) = &self.context_card {
+            consider(card.until);
+            // Click-elsewhere sampling cadence, only while
+            // the card is visible (bounded by its lifetime).
+            consider(now + Duration::from_millis(100));
+        }
         if let Some(until) = self.force_open_until {
             consider(until);
         }
@@ -1752,6 +2123,7 @@ impl eframe::App for NotchApp {
             && !hovering
             && !self.expanded
             && self.peek.is_none()
+            && self.context_card.is_none()
             && self.force_open_until.is_none()
             && !self.manual_retract
             && !(self.cfg.show_timer && self.timer.countdown_running())
@@ -1789,6 +2161,7 @@ impl eframe::App for NotchApp {
                 .unwrap_or(false);
         let beats = !self.expanded
             && !peek_active
+            && !context_active
             && ((self.cfg.show_music && self.media.has_session && self.media.playing) || idle);
         let delay = repaint_delay_ms(
             animating || (self.expanded && self.cfg.show_music && self.media.playing),
@@ -1925,11 +2298,20 @@ impl NotchApp {
             }
         } else if self.mic_in_use && self.cfg.mic_indicator {
             self.idle_since = None;
+            // Blink: smooth ~1s pulse (fade + slight swell)
+            // while the mic is live, so it reads as "recording"
+            // at a glance instead of a static dot. Repaint is
+            // requested only here, i.e. only while the mic is
+            // active and this pill is on screen.
+            let t = ctx.input(|i| i.time) as f32;
+            let pulse = 0.5 + 0.5 * (t * std::f32::consts::TAU).sin();
+            let alpha = 0.25 + 0.75 * pulse;
             painter.circle_filled(
                 egui::pos2(rect.min.x + 16.0, center.y),
-                4.0,
-                theme::danger(),
+                3.4 + 0.9 * pulse,
+                theme::danger().gamma_multiply(alpha),
             );
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         // Right overlay: equalizer while playing, else bell count.
@@ -1973,6 +2355,160 @@ impl NotchApp {
                 egui::FontId::proportional(11.5),
                 accent,
             );
+        }
+    }
+
+    /// Contextual card (selection actions). Non-activating
+    /// like peeks: WM_MOUSEACTIVATE returns MA_NOACTIVATE
+    /// unless a text field wants the keyboard (win/window.rs),
+    /// so clicking an action never steals focus from the
+    /// app the user selected text in.
+    fn context_card_ui(&mut self, ui: &mut egui::Ui, accent: egui::Color32) {
+        use crate::context_ui;
+        // Actions ONLY (user, 2 Jan 2027): no header, no
+        // kind label, no content preview, no source app.
+        // The pill stays collapsed-size; buttons are the
+        // whole UI. QR (explicit tap) is the only taller
+        // state. Dismiss = click elsewhere / expiry / Esc
+        // via hover-expand suppression lifecycle.
+        let Some(card) = &self.context_card else {
+            return;
+        };
+        let actions = card.actions.clone();
+        let qr = card.qr.clone();
+        let message = card.message.clone();
+
+        let mut dismiss = false;
+        let mut back = false;
+        let mut save_qr = false;
+        let mut clicked: Option<crate::context::ContextAction> = None;
+
+        if let Some((_payload, matrix)) = &qr {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                context_ui::draw_qr(ui, matrix, 196.0);
+                ui.horizontal(|ui| {
+                    if theme::button(ui, "Save image", theme::Btn::Primary, accent, 0.0) {
+                        save_qr = true;
+                    }
+                    if theme::button(ui, "Back", theme::Btn::Ghost, accent, 0.0) {
+                        back = true;
+                    }
+                    if theme::button(ui, "Close", theme::Btn::Ghost, accent, 0.0) {
+                        dismiss = true;
+                    }
+                });
+                if let Some((text, is_error)) = &message {
+                    theme::label(
+                        ui,
+                        egui::RichText::new(text.clone())
+                            .size(11.5)
+                            .color(if *is_error {
+                                theme::danger_soft()
+                            } else {
+                                theme::success_soft()
+                            }),
+                    );
+                }
+            });
+        } else {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // Center the compact row in the pill.
+                let row_h = 22.0;
+                let pad = ((ui.available_height() - row_h) / 2.0).max(0.0);
+                ui.add_space(pad);
+                ui.horizontal(|ui| {
+                    let est = actions.len() as f32 * 86.0;
+                    ui.add_space(((ui.available_width() - est) / 2.0).max(0.0));
+                    clicked = context_ui::notch_action_buttons(ui, &actions, accent);
+                });
+                if let Some((text, is_error)) = &message {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        theme::label(
+                            ui,
+                            egui::RichText::new(text.clone())
+                                .size(11.5)
+                                .color(if *is_error {
+                                    theme::danger_soft()
+                                } else {
+                                    theme::success_soft()
+                                }),
+                        );
+                    });
+                }
+            });
+        }
+
+        if dismiss {
+            self.context_card = None;
+            return;
+        }
+        if save_qr {
+            let result = self
+                .context_card
+                .as_ref()
+                .and_then(|c| c.qr.as_ref().map(|(_, m)| m.clone()))
+                .map(|m| crate::context::qr::save_qr_png(&m));
+            if let Some(card) = &mut self.context_card {
+                card.message = Some(match result {
+                    Some(Ok(path)) => (
+                        format!(
+                            "Saved {}",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        ),
+                        false,
+                    ),
+                    Some(Err(e)) => (e, true),
+                    None => ("No QR to save".to_string(), true),
+                });
+                card.until = Instant::now() + Duration::from_secs(25);
+            }
+            return;
+        }
+        if back {
+            if let Some(card) = &mut self.context_card {
+                card.qr = None;
+                card.until = Instant::now() + Duration::from_secs(8);
+            }
+            return;
+        }
+        let Some(action) = clicked else { return };
+        match context_ui::execute(ui.ctx(), &action) {
+            Ok(context_ui::ExecResult::Done) => {
+                self.context_card = None;
+            }
+            Ok(context_ui::ExecResult::Copied) => {
+                // No copy actions surface in the notch, but
+                // keep the path harmless if registry changes.
+                self.context_card = None;
+            }
+            Ok(context_ui::ExecResult::ShowQr(payload)) => {
+                match crate::context::qr::qr_matrix(&payload) {
+                    Ok(matrix) => {
+                        if let Some(card) = &mut self.context_card {
+                            card.qr = Some((payload, matrix));
+                            card.message = None;
+                            card.until = Instant::now() + Duration::from_secs(25);
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(card) = &mut self.context_card {
+                            card.message = Some(("Too long for a QR code".to_string(), true));
+                            card.until = card.until.max(Instant::now() + Duration::from_secs(4));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(card) = &mut self.context_card {
+                    card.message = Some((e, true));
+                    card.until = card.until.max(Instant::now() + Duration::from_secs(4));
+                }
+            }
         }
     }
 
@@ -2235,7 +2771,7 @@ impl NotchApp {
         }
         // Clear gap above the bottom nav: page content (notes
         // editor included) always ends before the nav area.
-        let content_h = (ui.available_height() - theme::NAV_H - 14.0).max(70.0);
+        let content_h = (ui.available_height() - theme::NAV_H - 8.0).max(70.0);
         // Page transition: fade + slide up on switch.
         let t = (self.page_changed_at.elapsed().as_secs_f32() / 0.22).min(1.0);
         let ease_t = 1.0 - (1.0 - t).powi(3);
@@ -2295,6 +2831,7 @@ impl NotchApp {
                 &self.clip,
                 &mut self.clip_page,
                 &self.clip_cmd,
+                &self.cfg,
                 accent,
             ),
             Page::Notes => pages::notes::ui(&mut content, &mut self.notes, &self.cfg, accent),
@@ -2312,13 +2849,16 @@ impl NotchApp {
                 }
             }
             Page::Settings => {
-                if pages::settings::ui(&mut content, &mut self.cfg, accent) {
+                if pages::settings::ui(&mut content, &mut self.cfg, &self.clip_cmd, accent) {
                     theme::set_style(&self.cfg.style);
                     self.cfg.save();
                 }
             }
         }
-        ui.add_space(content_h + 2.0);
+        // Pin nav to the bottom of the inner rect: content
+        // + 8px gap + nav exactly fills the height, so no
+        // dead space remains below the nav.
+        ui.add_space(content_h + 8.0);
         self.nav_ui(ui, &pages, accent);
     }
 

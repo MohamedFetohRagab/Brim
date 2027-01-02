@@ -18,7 +18,7 @@ pub const PEEK_H: f32 = 68.0;
 pub const HUD_W: f32 = 260.0;
 pub const HUD_H: f32 = 48.0;
 pub const EXPANDED_W: f32 = 440.0;
-pub const EXPANDED_H: f32 = 268.0;
+pub const EXPANDED_H: f32 = 256.0;
 
 /// v9 animation architecture: ONE fixed-size transparent window,
 /// sized for the largest expanded notch (Settings sliders max

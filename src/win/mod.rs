@@ -13,6 +13,7 @@ pub mod capsule;
 mod clipboard;
 #[cfg(windows)]
 mod common;
+pub mod context;
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
@@ -72,6 +73,9 @@ mod imp {
     pub fn take_right_click() -> bool {
         false
     }
+    pub fn primary_mouse_down() -> bool {
+        false
+    }
     pub fn set_pill_hit_rect(_l: i32, _t: i32, _r: i32, _b: i32) {}
     pub fn update_click_through(
         _hwnd: isize,
@@ -126,6 +130,15 @@ mod imp {
         Vec::new()
     }
     pub fn launch_program(_path: &str) {}
+    pub fn open_uri(_uri: &str) -> bool {
+        false
+    }
+    pub fn open_path(_path: &str) -> bool {
+        false
+    }
+    pub fn reveal_path(_path: &str) -> bool {
+        false
+    }
     pub fn start_file_drag(_path: &std::path::Path) {}
     pub fn set_acrylic(_hwnd: isize, _enabled: bool) {}
 }

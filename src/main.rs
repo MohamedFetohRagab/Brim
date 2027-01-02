@@ -5,6 +5,11 @@ mod app;
 mod arabic;
 mod capsule;
 mod config;
+// Context Engine: pure classification/actions/QR (Phase A),
+// Windows event sources (Phase B, win::context), UI +
+// execution (Phase C, context_ui + app.rs).
+mod context;
+mod context_ui;
 mod fonts;
 mod icon_masks;
 mod icons;

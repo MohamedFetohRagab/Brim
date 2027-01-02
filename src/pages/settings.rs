@@ -1,10 +1,17 @@
 use crate::config::Config;
 use crate::icons;
 use crate::pages::Page;
+use crate::state::ClipCmd;
 use crate::theme;
 use eframe::egui;
+use std::sync::mpsc::Sender;
 
-pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
+pub fn ui(
+    ui: &mut egui::Ui,
+    cfg: &mut Config,
+    clip_cmd: &Sender<ClipCmd>,
+    accent: egui::Color32,
+) -> bool {
     let mut changed = false;
     egui::ScrollArea::vertical()
         .max_height(ui.available_height())
@@ -48,6 +55,159 @@ pub fn ui(ui: &mut egui::Ui, cfg: &mut Config, accent: egui::Color32) -> bool {
                         "Pinned items are kept. Copies marked private by password managers are never recorded.",
                     ),
                 );
+            });
+            ui.add_space(theme::SPACE_MD);
+
+            // Context Engine (Phase C): selection watching,
+            // contextual card, smart clipboard. Everything
+            // is local; turning sources off (or pausing)
+            // stops the worker entirely — no hooks, no
+            // polling. See docs/CONTEXT-ENGINE.md.
+            theme::label(ui, theme::section("Context & Clipboard"));
+            ui.add_space(7.0);
+            theme::card_frame().show(ui, |ui| {
+                icon_row(ui, icons::SEARCH, accent, "Smart selection", |ui| {
+                    if theme::toggle(ui, &mut cfg.smart_selection_enabled, accent) {
+                        changed = true;
+                    }
+                });
+                theme::label(
+                    ui,
+                    theme::faint(
+                        "Watch text selections in other apps and offer actions. Password fields and excluded apps are never read.",
+                    ),
+                );
+                ui.add_space(7.0);
+                icon_row(ui, icons::GRID, accent, "Contextual notch card", |ui| {
+                    if theme::toggle(ui, &mut cfg.contextual_notch_enabled, accent) {
+                        changed = true;
+                    }
+                });
+                ui.add_space(7.0);
+                icon_row(ui, icons::CLIPBOARD, accent, "Smart clipboard", |ui| {
+                    if theme::toggle(ui, &mut cfg.smart_clipboard_enabled, accent) {
+                        changed = true;
+                    }
+                });
+                theme::label(
+                    ui,
+                    theme::faint(
+                        "Kind chips and actions on the Clipboard page. Sensitive-looking entries stay masked.",
+                    ),
+                );
+                ui.add_space(7.0);
+                ui.separator();
+                ui.add_space(7.0);
+                icon_row(ui, icons::NOTE, accent, "Show text preview", |ui| {
+                    if theme::toggle(ui, &mut cfg.context_show_preview, accent) {
+                        changed = true;
+                    }
+                });
+                ui.add_space(7.0);
+                if slider_row_int(
+                    ui,
+                    accent,
+                    "Selection delay",
+                    &mut cfg.selection_debounce_ms,
+                    100,
+                    1000,
+                    10,
+                    " ms",
+                ) {
+                    changed = true;
+                }
+                ui.add_space(7.0);
+                let mut min_len = cfg.context_min_selection_len as u64;
+                if slider_row_int(
+                    ui,
+                    accent,
+                    "Minimum selection",
+                    &mut min_len,
+                    2,
+                    20,
+                    1,
+                    " chars",
+                ) {
+                    cfg.context_min_selection_len = min_len as usize;
+                    changed = true;
+                }
+                ui.add_space(7.0);
+                let mut max_preview = cfg.context_max_preview_len as u64;
+                if slider_row_int(
+                    ui,
+                    accent,
+                    "Preview length",
+                    &mut max_preview,
+                    20,
+                    160,
+                    5,
+                    " chars",
+                ) {
+                    cfg.context_max_preview_len = max_preview as usize;
+                    changed = true;
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+                theme::label(ui, theme::body("Excluded apps"));
+                ui.add_space(4.0);
+                if list_field(
+                    ui,
+                    &mut cfg.context_excluded_apps,
+                    "excluded-apps",
+                    "keepass.exe, 1password.exe",
+                    accent,
+                ) {
+                    changed = true;
+                }
+                ui.add_space(3.0);
+                theme::label(
+                    ui,
+                    theme::faint("Comma-separated process names. Selections in these apps are never read."),
+                );
+                ui.add_space(10.0);
+                theme::label(ui, theme::body("Disabled actions"));
+                ui.add_space(4.0);
+                if list_field(
+                    ui,
+                    &mut cfg.context_disabled_actions,
+                    "disabled-actions",
+                    "search, qr",
+                    accent,
+                ) {
+                    changed = true;
+                }
+                ui.add_space(3.0);
+                theme::label(
+                    ui,
+                    theme::faint(
+                        "Comma-separated action ids: open, compose, call, sms, copy, copy-markdown, qr, search, reveal.",
+                    ),
+                );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+                icon_row(ui, icons::SNOOZE, accent, "Pause context monitoring", |ui| {
+                    if theme::toggle(ui, &mut cfg.pause_context_monitoring, accent) {
+                        changed = true;
+                    }
+                });
+                theme::label(
+                    ui,
+                    theme::faint(
+                        "Stops selection and clipboard-change watching until unpaused. Clipboard history capture is separate.",
+                    ),
+                );
+                ui.add_space(10.0);
+                if theme::button(
+                    ui,
+                    "Clear clipboard history",
+                    theme::Btn::Destructive,
+                    accent,
+                    0.0,
+                ) {
+                    let _ = clip_cmd.send(ClipCmd::ClearAll);
+                }
             });
             ui.add_space(theme::SPACE_MD);
 
@@ -792,6 +952,90 @@ fn slider_row(
             }
         });
     });
+    changed
+}
+
+/// Integer slider row (Context Engine settings): value
+/// snaps to `step`, shown with its suffix.
+#[allow(clippy::too_many_arguments)]
+fn slider_row_int(
+    ui: &mut egui::Ui,
+    accent: egui::Color32,
+    label: &str,
+    value: &mut u64,
+    min: u64,
+    max: u64,
+    step: u64,
+    suffix: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        theme::label(ui, theme::body(label));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::label(ui, theme::dim(&format!("{value}{suffix}")));
+            let mut f = *value as f32;
+            if theme::slider(ui, &mut f, min as f32..=max as f32, accent).changed() {
+                let raw = f.round() as u64;
+                let snapped = (((raw + step / 2) / step) * step).clamp(min, max);
+                if snapped != *value {
+                    *value = snapped;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+/// Comma-separated list editor (excluded apps / disabled
+/// actions). The text buffer lives in egui temp data and
+/// commits to config on focus loss or Enter, so typing
+/// does not restart the context worker per keystroke.
+fn list_field(
+    ui: &mut egui::Ui,
+    list: &mut Vec<String>,
+    id: &str,
+    hint: &str,
+    accent: egui::Color32,
+) -> bool {
+    let joined = list.join(", ");
+    let data_id = egui::Id::new(("context-list-field", id));
+    // (buffer, last committed joined value)
+    let mut state: (String, String) = ui
+        .ctx()
+        .data_mut(|d| d.get_temp(data_id))
+        .unwrap_or_else(|| (joined.clone(), joined.clone()));
+    if state.1 != joined {
+        // Config changed elsewhere; resync the buffer.
+        state = (joined.clone(), joined.clone());
+    }
+    let resp = theme::input_h(
+        ui,
+        &mut state.0,
+        hint,
+        ui.available_width(),
+        1,
+        accent,
+        34.0,
+    );
+    let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut changed = false;
+    if resp.lost_focus() || enter {
+        let parsed: Vec<String> = state
+            .0
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parsed != *list {
+            *list = parsed;
+            changed = true;
+        }
+        let joined = list.join(", ");
+        state = (joined.clone(), joined);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(data_id, state));
     changed
 }
 

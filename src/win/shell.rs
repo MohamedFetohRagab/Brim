@@ -183,6 +183,76 @@ pub fn launch_program(path: &str) {
     }
 }
 
+/// Context Engine: open a URI with its default handler.
+/// Scheme allowlist only (https/http/mailto/tel/sms/geo) —
+/// a classified selection must never be able to launch an
+/// arbitrary protocol handler or local program. Returns
+/// false when the scheme is refused or ShellExecuteW
+/// reports failure (<= 32); the caller shows the error.
+pub fn open_uri(uri: &str) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return false;
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "https" | "http" | "mailto" | "tel" | "sms" | "geo"
+    ) {
+        crate::log::warn("context action: refused non-allowlisted URI scheme");
+        return false;
+    }
+    let wide: Vec<u16> = uri.encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    result.0 as isize > 32
+}
+
+/// Context Engine: open a file/folder path. Existence is
+/// re-checked here (the classified path may be stale or
+/// an unexpanded %VAR% path, which we refuse rather than
+/// guessing). No shell string is ever built.
+pub fn open_path(path: &str) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    if path.starts_with('%') || !std::path::Path::new(path).exists() {
+        return false;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    result.0 as isize > 32
+}
+
+/// Context Engine: reveal a path in Explorer
+/// (`explorer.exe /select,<path>` as ONE argument via
+/// Command — never a shell-concatenated string). Explorer
+/// exits 1 even on success, so spawn success is the only
+/// signal available.
+pub fn reveal_path(path: &str) -> bool {
+    if path.starts_with('%') || !std::path::Path::new(path).exists() {
+        return false;
+    }
+    std::process::Command::new("explorer")
+        .arg(format!("/select,{path}"))
+        .spawn()
+        .is_ok()
+}
+
 /// Installed apps from Start Menu shortcuts (v16): direct
 /// list instead of a file picker to Desktop. Scans
 /// ProgramData + AppData Start Menu Programs recursively

@@ -511,6 +511,16 @@ pub fn take_right_click() -> bool {
     RIGHT_CLICK_PENDING.swap(false, Ordering::SeqCst)
 }
 
+/// Is the primary mouse button currently held anywhere?
+/// Context Engine click-elsewhere dismissal: the notch is
+/// click-through outside the pill, so egui never sees
+/// clicks in other apps. Only sampled while a contextual
+/// card is visible (bounded, ~8s), never as a poll loop.
+pub fn primary_mouse_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0 }
+}
+
 /// Text-entry mode: while wanted, mouse clicks activate the
 /// notch window and we take foreground+focus once on the
 /// rising edge so WM_CHAR reaches egui's TextEdit. Called

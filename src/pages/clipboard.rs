@@ -1,4 +1,6 @@
-use crate::config::ClipboardPins;
+use crate::config::{ClipboardPins, Config};
+use crate::context::{classify, Classified, ContextAction, ContextKind};
+use crate::context_ui;
 use crate::icons;
 use crate::state::{clip_pin_key, ClipCmd, ClipItem, ClipKind, ClipState};
 use crate::theme;
@@ -17,9 +19,24 @@ use std::sync::mpsc::Sender;
 /// Thumbnails are shown at ~92x60 pt; 256 px covers HiDPI
 /// and the cover-crop without uploading a native-size
 /// (up to 4096x4096) texture per item (audit M2).
+///
+/// Smart Clipboard (Context Engine Phase C): text entries
+/// are classified locally (cached per entry, see
+/// `classified`) and show a kind chip + detail; expanding
+/// an entry offers contextual actions (open / compose /
+/// QR / copy as Markdown …). Sensitive-looking entries are
+/// masked and get no actions. The capture pipeline, pins,
+/// delete/clear, retention, tombstones and password-manager
+/// opt-outs are untouched. Classification runs on the
+/// entry preview the worker already capped (600 chars), so
+/// actions operate on that text — see docs/CONTEXT-ENGINE.md.
+/// With smart clipboard off in Settings, the page renders
+/// exactly as before.
 const MAX_THUMB_PX: u32 = 256;
 /// Cache entries (successes + remembered failures), FIFO.
 const MAX_THUMB_CACHE: usize = 24;
+/// Classification cache entries, FIFO.
+const MAX_CLASSIFY_CACHE: usize = 64;
 
 pub struct ClipPageState {
     pub pins: ClipboardPins,
@@ -28,6 +45,18 @@ pub struct ClipPageState {
     /// it is not re-decoded every frame (audit M2).
     tex: HashMap<String, Option<egui::TextureHandle>>,
     tex_order: std::collections::VecDeque<String>,
+    /// Classification by item id, validated against the
+    /// item content hash: classify once per entry, not
+    /// every frame. Bounded FIFO like the thumb cache.
+    classified: HashMap<String, (u64, Classified)>,
+    classified_order: std::collections::VecDeque<String>,
+    /// Entry expanded to show contextual actions.
+    expanded_id: Option<String>,
+    /// QR view inside the expanded entry:
+    /// (item id, payload, matrix).
+    qr: Option<(String, String, Vec<Vec<bool>>)>,
+    /// Status/error line: (item id, text, is_error).
+    message: Option<(String, String, bool)>,
 }
 
 /// Allocation-free equivalent of `state::clip_is_pinned`:
@@ -61,6 +90,11 @@ impl Default for ClipPageState {
             pins: ClipboardPins::load(),
             tex: HashMap::new(),
             tex_order: std::collections::VecDeque::new(),
+            classified: HashMap::new(),
+            classified_order: std::collections::VecDeque::new(),
+            expanded_id: None,
+            qr: None,
+            message: None,
         }
     }
 }
@@ -86,6 +120,35 @@ impl ClipPageState {
         }
         self.tex.insert(id.to_string(), tex.clone());
         tex
+    }
+
+    /// Classify a text entry once and cache it (keyed by
+    /// id, validated by content hash so a re-copied item
+    /// under the same id reclassifies). The raw preview is
+    /// not retained beyond the `Classified` the actions
+    /// need; `original` is cleared, and for sensitive
+    /// entries `normalized`/`preview` are already masked
+    /// by the classifier.
+    fn classified(&mut self, item: &ClipItem) -> Classified {
+        if let Some((hash, cached)) = self.classified.get(&item.id) {
+            if *hash == item.hash {
+                return cached.clone();
+            }
+        }
+        let mut classified = classify(&item.preview);
+        classified.original.clear();
+        classified.original.shrink_to_fit();
+        if !self.classified.contains_key(&item.id) {
+            self.classified_order.push_back(item.id.clone());
+            while self.classified_order.len() > MAX_CLASSIFY_CACHE {
+                if let Some(old) = self.classified_order.pop_front() {
+                    self.classified.remove(&old);
+                }
+            }
+        }
+        self.classified
+            .insert(item.id.clone(), (item.hash, classified.clone()));
+        classified
     }
 
     fn toggle_pin(&mut self, item: &ClipItem) {
@@ -138,8 +201,10 @@ pub fn ui(
     state: &ClipState,
     page: &mut ClipPageState,
     cmd: &Sender<ClipCmd>,
+    cfg: &Config,
     accent: egui::Color32,
 ) {
+    let smart = cfg.smart_clipboard_enabled;
     // Header: title + count, Clear All pill top-right.
     ui.horizontal(|ui| {
         icons::ui_icon(ui, icons::CLIPBOARD, theme::ICON_LG - 1.0, accent);
@@ -185,6 +250,11 @@ pub fn ui(
                     theme::text_dim().lerp_to_gamma(theme::text(), hover),
                 );
                 if resp.clicked() {
+                    page.expanded_id = None;
+                    page.qr = None;
+                    page.message = None;
+                    page.classified.clear();
+                    page.classified_order.clear();
                     let _ = cmd.send(ClipCmd::ClearAll);
                 }
             }
@@ -224,6 +294,10 @@ pub fn ui(
     let mut use_id: Option<String> = None;
     let mut delete_id: Option<String> = None;
     let mut pin_idx: Option<usize> = None;
+    let mut expand_toggle_id: Option<String> = None;
+    let mut action_click: Option<(String, ContextAction)> = None;
+    let mut qr_copy: Option<String> = None;
+    let mut qr_close = false;
 
     egui::ScrollArea::vertical()
         .max_height(ui.available_height())
@@ -242,10 +316,48 @@ pub fn ui(
                     ui.add_space(4.0);
                 }
                 let pinned = pinned[item_idx];
-                let card_h = if item.kind == ClipKind::Image {
+                // Smart Clipboard: classify text entries
+                // (cached). Images/files keep the legacy
+                // presentation and actions.
+                let classified = if smart && item.kind == ClipKind::Text {
+                    Some(page.classified(item))
+                } else {
+                    None
+                };
+                let sensitive = classified
+                    .as_ref()
+                    .is_some_and(|c| c.kind == ContextKind::Sensitive);
+                let expanded = classified.is_some()
+                    && !sensitive
+                    && page.expanded_id.as_deref() == Some(item.id.as_str());
+                let qr_open = expanded && page.qr.as_ref().is_some_and(|(id, _, _)| id == &item.id);
+                let base_h = if item.kind == ClipKind::Image {
                     76.0
+                } else if classified.is_some() {
+                    64.0
                 } else {
                     52.0
+                };
+                // Expanded height fits the wrapped action
+                // rows (4-5 actions wrap to two) plus an
+                // optional status line; QR view is taller.
+                let card_h = if qr_open {
+                    base_h + 252.0
+                } else if expanded {
+                    let action_count = classified.as_ref().map_or(0, |c| {
+                        context_ui::filtered_actions(c, &cfg.context_disabled_actions).len()
+                    });
+                    let mut extra = if action_count > 3 { 88.0 } else { 52.0 };
+                    if page
+                        .message
+                        .as_ref()
+                        .is_some_and(|(mid, _, _)| mid == &item.id)
+                    {
+                        extra += 20.0;
+                    }
+                    base_h + extra
+                } else {
+                    base_h
                 };
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), card_h),
@@ -272,15 +384,18 @@ pub fn ui(
                 theme::focus_ring(ui.painter(), rect, theme::RADIUS_MEDIUM, &resp, accent);
 
                 // Kind icon / image thumbnail on the left.
+                // Main-row center: pin/trash/chevron stay on
+                // the entry row when the card expands below.
+                let main_cy = rect.min.y + base_h / 2.0;
                 let thumb_rect = if item.kind == ClipKind::Image {
                     egui::Rect::from_min_size(
                         egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0),
-                        egui::vec2(92.0, card_h - 16.0),
+                        egui::vec2(92.0, base_h - 16.0),
                     )
                 } else {
                     egui::Rect::from_center_size(
-                        egui::pos2(rect.min.x + 30.0, rect.center().y),
-                        egui::vec2(44.0, card_h - 12.0),
+                        egui::pos2(rect.min.x + 30.0, main_cy),
+                        egui::vec2(44.0, base_h - 12.0),
                     )
                 };
                 let mut drew_image = false;
@@ -325,10 +440,11 @@ pub fn ui(
                     }
                 }
                 if !drew_image {
-                    let glyph = match item.kind {
-                        ClipKind::Image => icons::SEARCH,
-                        ClipKind::Files => icons::SAFE,
-                        _ => icons::CLIPBOARD,
+                    let glyph = match (&classified, item.kind) {
+                        (Some(c), _) => context_ui::kind_icon(c.kind),
+                        (None, ClipKind::Image) => icons::SEARCH,
+                        (None, ClipKind::Files) => icons::SAFE,
+                        (None, _) => icons::CLIPBOARD,
                     };
                     ui.painter().circle_filled(
                         thumb_rect.center(),
@@ -341,11 +457,64 @@ pub fn ui(
                 // Preview: up to two lines, cropped. Image
                 // items show NO text at all — the rounded
                 // image speaks for itself (user request).
+                // Smart text entries get a kind chip + detail
+                // row above a one-line preview; sensitive
+                // entries are masked, never previewed.
                 let text_rect = egui::Rect::from_min_max(
                     egui::pos2(rect.min.x + 60.0, rect.min.y + 7.0),
-                    egui::pos2(rect.max.x - 76.0, rect.max.y - 5.0),
+                    egui::pos2(
+                        rect.max.x - if classified.is_some() { 108.0 } else { 76.0 },
+                        rect.min.y + base_h - 5.0,
+                    ),
                 );
-                if item.kind != ClipKind::Image {
+                if let Some(c) = &classified {
+                    let mut text_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    text_ui.spacing_mut().item_spacing.y = 3.0;
+                    text_ui.horizontal(|ui| {
+                        // Chip doubles as the expand toggle
+                        // (sensitive entries have no actions,
+                        // so their chip is display-only).
+                        let chip = context_ui::kind_chip_ui(ui, c.kind, accent, !sensitive);
+                        if chip.clicked() {
+                            expand_toggle_id = Some(item.id.clone());
+                        }
+                        let detail = if sensitive {
+                            Some("Hidden for safety".to_string())
+                        } else {
+                            c.detail.clone()
+                        };
+                        if let Some(detail) = detail {
+                            theme::one_line(
+                                ui,
+                                egui::RichText::new(crate::arabic::shape(&detail))
+                                    .size(theme::TYPE_FAINT)
+                                    .color(theme::text_faint()),
+                                ui.available_width(),
+                            );
+                        }
+                    });
+                    if sensitive {
+                        theme::label(
+                            &mut text_ui,
+                            egui::RichText::new("••••••••")
+                                .size(theme::TYPE_BODY)
+                                .color(theme::text_dim()),
+                        );
+                    } else if cfg.context_show_preview {
+                        let preview = context_ui::preview_text(c, cfg.context_max_preview_len);
+                        theme::one_line(
+                            &mut text_ui,
+                            egui::RichText::new(crate::arabic::shape(&preview))
+                                .size(theme::TYPE_BODY)
+                                .color(theme::text()),
+                            text_rect.width(),
+                        );
+                    }
+                } else if item.kind != ClipKind::Image {
                     let mut preview = String::new();
                     for line in item
                         .preview
@@ -375,10 +544,124 @@ pub fn ui(
                     );
                 }
 
+                // Expand chevron (smart text, non-sensitive):
+                // reveals contextual actions below the row.
+                // Card-body click still copies the entry back,
+                // exactly as before.
+                if classified.is_some() && !sensitive {
+                    let chev_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.max.x - 84.0, main_cy),
+                        egui::vec2(28.0, 28.0),
+                    );
+                    let chev_resp =
+                        ui.interact(chev_rect, resp.id.with("expand"), egui::Sense::click());
+                    let chev_resp = theme::pointer(chev_resp);
+                    let chev_hover = ui
+                        .ctx()
+                        .animate_bool(resp.id.with("expandh"), chev_resp.hovered());
+                    if expanded || chev_hover > 0.01 {
+                        ui.painter().circle_filled(
+                            chev_rect.center(),
+                            13.0,
+                            accent.gamma_multiply(0.12 + 0.12 * chev_hover),
+                        );
+                    }
+                    let c = chev_rect.center();
+                    let dir = if expanded { -1.0 } else { 1.0 };
+                    let stroke = egui::Stroke::new(
+                        1.8_f32,
+                        theme::text_faint().lerp_to_gamma(accent, chev_hover),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(c.x - 5.0, c.y - 2.5 * dir),
+                            egui::pos2(c.x, c.y + 2.5 * dir),
+                        ],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(c.x, c.y + 2.5 * dir),
+                            egui::pos2(c.x + 5.0, c.y - 2.5 * dir),
+                        ],
+                        stroke,
+                    );
+                    if chev_resp.clicked() {
+                        expand_toggle_id = Some(item.id.clone());
+                    }
+                }
+
+                // Expanded contextual actions / QR view.
+                if expanded {
+                    if let Some(c) = &classified {
+                        let area = egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x + 12.0, rect.min.y + base_h - 2.0),
+                            egui::pos2(rect.max.x - 12.0, rect.max.y - 6.0),
+                        );
+                        let mut area_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(area)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        area_ui.spacing_mut().item_spacing.y = 6.0;
+                        if qr_open {
+                            if let Some((_, payload, matrix)) = &page.qr {
+                                area_ui.horizontal(|ui| {
+                                    let size = 168.0;
+                                    ui.add_space(((ui.available_width() - size) / 2.0).max(0.0));
+                                    context_ui::draw_qr(ui, matrix, size);
+                                });
+                                area_ui.horizontal(|ui| {
+                                    if theme::button(
+                                        ui,
+                                        "Copy payload",
+                                        theme::Btn::Secondary,
+                                        accent,
+                                        0.0,
+                                    ) {
+                                        qr_copy = Some(payload.clone());
+                                    }
+                                    if theme::button(ui, "Close QR", theme::Btn::Ghost, accent, 0.0)
+                                    {
+                                        qr_close = true;
+                                    }
+                                });
+                            }
+                        } else {
+                            let actions =
+                                context_ui::filtered_actions(c, &cfg.context_disabled_actions);
+                            if actions.is_empty() {
+                                theme::label(
+                                    &mut area_ui,
+                                    theme::faint("All actions disabled in Settings"),
+                                );
+                            } else if let Some(action) =
+                                context_ui::action_buttons(&mut area_ui, &actions, accent)
+                            {
+                                action_click = Some((item.id.clone(), action));
+                            }
+                        }
+                        if let Some((mid, text, is_error)) = &page.message {
+                            if mid == &item.id {
+                                theme::label(
+                                    &mut area_ui,
+                                    egui::RichText::new(text.clone()).size(12.0).color(
+                                        if *is_error {
+                                            theme::danger_soft()
+                                        } else {
+                                            theme::success_soft()
+                                        },
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+
                 // Pin + trash on the right, pointer cursor,
                 // trash warms red on hover (notification style).
                 let pin_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.max.x - 52.0, rect.center().y),
+                    egui::pos2(rect.max.x - 52.0, main_cy),
                     egui::vec2(28.0, 28.0),
                 );
                 let pin_resp = ui.interact(pin_rect, resp.id.with("pin"), egui::Sense::click());
@@ -409,7 +692,7 @@ pub fn ui(
                 }
 
                 let trash_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.max.x - 20.0, rect.center().y),
+                    egui::pos2(rect.max.x - 20.0, main_cy),
                     egui::vec2(28.0, 28.0),
                 );
                 let trash_resp =
@@ -427,6 +710,14 @@ pub fn ui(
                 );
                 if trash_resp.clicked() {
                     delete_id = Some(item.id.clone());
+                } else if pin_resp.clicked()
+                    || expand_toggle_id.as_deref() == Some(item.id.as_str())
+                    || action_click.as_ref().is_some_and(|(id, _)| id == &item.id)
+                    || qr_copy.is_some()
+                    || qr_close
+                {
+                    // A control inside the card handled the
+                    // click; do not also copy the entry back.
                 } else if resp.clicked() {
                     use_id = Some(item.id.clone());
                 }
@@ -439,7 +730,57 @@ pub fn ui(
             page.toggle_pin(item);
         }
     }
+    if let Some(id) = expand_toggle_id {
+        if page.expanded_id.as_deref() == Some(id.as_str()) {
+            page.expanded_id = None;
+            page.qr = None;
+            page.message = None;
+        } else {
+            page.expanded_id = Some(id);
+            page.qr = None;
+            page.message = None;
+        }
+    }
+    if qr_close {
+        page.qr = None;
+    }
+    if let Some(payload) = qr_copy {
+        ui.ctx().copy_text(payload);
+        if let Some(id) = page.expanded_id.clone() {
+            page.message = Some((id, "Copied".to_string(), false));
+        }
+    }
+    if let Some((id, action)) = action_click {
+        match context_ui::execute(ui.ctx(), &action) {
+            Ok(context_ui::ExecResult::Done) => {
+                page.message = None;
+            }
+            Ok(context_ui::ExecResult::Copied) => {
+                page.message = Some((id, "Copied".to_string(), false));
+            }
+            Ok(context_ui::ExecResult::ShowQr(payload)) => {
+                match crate::context::qr::qr_matrix(&payload) {
+                    Ok(matrix) => {
+                        page.qr = Some((id, payload, matrix));
+                        page.message = None;
+                    }
+                    Err(_) => {
+                        page.message = Some((id, "Too long for a QR code".to_string(), true));
+                    }
+                }
+            }
+            Err(e) => {
+                page.message = Some((id, e, true));
+            }
+        }
+    }
     if let Some(id) = delete_id {
+        if page.expanded_id.as_deref() == Some(id.as_str()) {
+            page.expanded_id = None;
+            page.qr = None;
+            page.message = None;
+        }
+        page.classified.remove(&id);
         let _ = cmd.send(ClipCmd::Delete(id));
     } else if let Some(id) = use_id {
         let _ = cmd.send(ClipCmd::Use(id));

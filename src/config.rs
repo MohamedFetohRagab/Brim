@@ -122,6 +122,54 @@ pub struct Config {
     /// default; user can turn it off here (override).
     #[serde(default = "default_true")]
     pub follow_rustyfiles_look: bool,
+    /// Context Engine (Phase C): watch text selections in
+    /// other apps (UI Automation, debounced) and offer
+    /// contextual actions. Default ON; turning it (and
+    /// smart clipboard) off stops the worker entirely —
+    /// no hooks, no polling. See docs/CONTEXT-ENGINE.md.
+    #[serde(default = "default_true")]
+    pub smart_selection_enabled: bool,
+    /// Context-aware Clipboard page (kind chips + actions)
+    /// and clipboard-change refresh. Default ON.
+    #[serde(default = "default_true")]
+    pub smart_clipboard_enabled: bool,
+    /// Show the contextual action card in the notch when
+    /// text is selected. Default ON. Off = selections are
+    /// not watched at all (the worker's selection source
+    /// is not started), even if smart selection is on.
+    #[serde(default = "default_true")]
+    pub contextual_notch_enabled: bool,
+    /// Selection debounce: wait this long after the last
+    /// selection gesture before reading the selection.
+    #[serde(default = "default_selection_debounce_ms")]
+    pub selection_debounce_ms: u64,
+    /// Show a preview of the selected/copied text in the
+    /// contextual card. Off shows only kind + actions.
+    /// Sensitive content is never previewed either way.
+    #[serde(default = "default_true")]
+    pub context_show_preview: bool,
+    /// Max characters of preview in the contextual card.
+    #[serde(default = "default_context_max_preview_len")]
+    pub context_max_preview_len: usize,
+    /// Selections shorter than this (trimmed, chars) are
+    /// ignored as accidental.
+    #[serde(default = "default_context_min_selection_len")]
+    pub context_min_selection_len: usize,
+    /// Process image names (e.g. "keepass.exe") whose
+    /// selections are never read. Case-insensitive,
+    /// ".exe" optional.
+    #[serde(default)]
+    pub context_excluded_apps: Vec<String>,
+    /// Context action ids never offered (e.g. "search",
+    /// "qr", "open"). See docs/CONTEXT-ENGINE.md.
+    #[serde(default)]
+    pub context_disabled_actions: Vec<String>,
+    /// Pause all context monitoring: the worker is dropped
+    /// (hooks/listener removed) until unpaused. The
+    /// Clipboard page keeps its existing capture pipeline;
+    /// only the Context Engine sources stop.
+    #[serde(default)]
+    pub pause_context_monitoring: bool,
 }
 
 fn default_true() -> bool {
@@ -151,6 +199,36 @@ fn default_notes_color() -> [u8; 3] {
 }
 fn default_notes_font() -> f32 {
     13.0
+}
+fn default_selection_debounce_ms() -> u64 {
+    350
+}
+fn default_context_max_preview_len() -> usize {
+    80
+}
+fn default_context_min_selection_len() -> usize {
+    3
+}
+
+/// Trim, drop empties, dedupe (case-insensitive), cap —
+/// for the Context Engine's excluded-apps / disabled-
+/// actions lists, whether typed in Settings or hand-edited.
+fn normalize_string_list(list: &mut Vec<String>, cap: usize) {
+    let mut seen: Vec<String> = Vec::new();
+    list.retain_mut(|item| {
+        let trimmed = item.trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
+        *item = trimmed;
+        true
+    });
+    list.truncate(cap);
 }
 
 impl Default for Config {
@@ -207,6 +285,16 @@ impl Default for Config {
             auto_hide_delay_secs: 5.0,
             clock_format: "windows".to_string(),
             follow_rustyfiles_look: true,
+            smart_selection_enabled: true,
+            smart_clipboard_enabled: true,
+            contextual_notch_enabled: true,
+            selection_debounce_ms: default_selection_debounce_ms(),
+            context_show_preview: true,
+            context_max_preview_len: default_context_max_preview_len(),
+            context_min_selection_len: default_context_min_selection_len(),
+            context_excluded_apps: Vec::new(),
+            context_disabled_actions: Vec::new(),
+            pause_context_monitoring: false,
         }
     }
 }
@@ -455,6 +543,11 @@ impl Config {
             cfg.expanded_width = crate::theme::EXPANDED_W;
             cfg.expanded_height = crate::theme::EXPANDED_H;
         }
+        // 2 Jan 2027: nav moved to the bottom edge, so the
+        // untouched 440x268 default shrinks a little.
+        if (cfg.expanded_width - 440.0).abs() < 0.5 && (cfg.expanded_height - 268.0).abs() < 0.5 {
+            cfg.expanded_height = crate::theme::EXPANDED_H;
+        }
         cfg.clamp();
         cfg
     }
@@ -485,6 +578,28 @@ impl Config {
             15 | 60 | 180 | 1440 => self.notes_default_reminder_mins,
             _ => 0,
         };
+        // Context Engine bounds (worker clamps debounce too).
+        self.selection_debounce_ms = self.selection_debounce_ms.clamp(50, 2_000);
+        self.context_max_preview_len = self.context_max_preview_len.clamp(10, 200);
+        self.context_min_selection_len = self.context_min_selection_len.clamp(1, 100);
+        normalize_string_list(&mut self.context_excluded_apps, 50);
+        normalize_string_list(&mut self.context_disabled_actions, 32);
+    }
+
+    /// Context worker sources wanted right now:
+    /// (selection, clipboard). Paused = both off (worker
+    /// dropped). Selection is only watched when the
+    /// contextual card can actually show; clipboard
+    /// notifications only matter while the Clipboard page
+    /// itself is enabled.
+    pub fn context_sources(&self) -> (bool, bool) {
+        if self.pause_context_monitoring {
+            return (false, false);
+        }
+        (
+            self.smart_selection_enabled && self.contextual_notch_enabled,
+            self.smart_clipboard_enabled && self.show_clipboard,
+        )
     }
     /// Atomic save (audit R-1): serialize, write to a temp
     /// file in the same directory, flush, then rename over the
@@ -1016,6 +1131,68 @@ mod tests {
         cfg.clipboard_retention_days = 0; // forever stays
         cfg.clamp();
         assert_eq!(cfg.clipboard_retention_days, 0);
+    }
+    #[test]
+    fn context_defaults_for_old_config_and_roundtrip() {
+        // Config written before Phase C: selection + smart
+        // clipboard + contextual card ON, not paused.
+        let old: Config = serde_json::from_str(r#"{"show_clipboard":true}"#).unwrap();
+        assert!(old.smart_selection_enabled);
+        assert!(old.smart_clipboard_enabled);
+        assert!(old.contextual_notch_enabled);
+        assert_eq!(old.selection_debounce_ms, 350);
+        assert!(old.context_show_preview);
+        assert_eq!(old.context_max_preview_len, 80);
+        assert_eq!(old.context_min_selection_len, 3);
+        assert!(old.context_excluded_apps.is_empty());
+        assert!(old.context_disabled_actions.is_empty());
+        assert!(!old.pause_context_monitoring);
+        assert_eq!(old.context_sources(), (true, true));
+
+        // Stored choices round-trip.
+        let cfg = Config {
+            smart_selection_enabled: false,
+            selection_debounce_ms: 600,
+            context_excluded_apps: vec!["keepass.exe".into()],
+            context_disabled_actions: vec!["search".into()],
+            pause_context_monitoring: true,
+            ..Default::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.smart_selection_enabled);
+        assert_eq!(back.selection_debounce_ms, 600);
+        assert_eq!(back.context_excluded_apps, ["keepass.exe"]);
+        assert_eq!(back.context_disabled_actions, ["search"]);
+        assert!(back.pause_context_monitoring);
+        // Paused = no sources, whatever the toggles say.
+        assert_eq!(back.context_sources(), (false, false));
+    }
+    #[test]
+    fn context_clamp_and_sources() {
+        let mut cfg = Config {
+            selection_debounce_ms: 10,
+            context_max_preview_len: 10_000,
+            context_min_selection_len: 0,
+            context_excluded_apps: vec![
+                " Chrome.exe ".into(),
+                "chrome.EXE".into(),
+                "".into(),
+                "code.exe".into(),
+            ],
+            ..Default::default()
+        };
+        cfg.clamp();
+        assert_eq!(cfg.selection_debounce_ms, 50);
+        assert_eq!(cfg.context_max_preview_len, 200);
+        assert_eq!(cfg.context_min_selection_len, 1);
+        assert_eq!(cfg.context_excluded_apps, ["Chrome.exe", "code.exe"]);
+        // Card off = selection not watched; clipboard page
+        // off = no clipboard notifications wanted.
+        cfg.contextual_notch_enabled = false;
+        cfg.show_clipboard = false;
+        assert_eq!(cfg.context_sources(), (false, false));
+        cfg.contextual_notch_enabled = true;
+        assert_eq!(cfg.context_sources(), (true, false));
     }
     #[test]
     fn legacy_history_entry_without_timestamp_parses() {
