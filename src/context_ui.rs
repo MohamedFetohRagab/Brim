@@ -73,7 +73,6 @@ fn short_label(action: &ContextAction) -> &'static str {
         "call" => "Call",
         "sms" => "SMS",
         "copy" => "Copy",
-        "copy-markdown" => "Markdown",
         "copy-coords" => "Coords",
         "copy-query" => "Place name",
         "copy-file-uri" => "File URI",

@@ -24,7 +24,7 @@ use std::sync::mpsc::Sender;
 /// are classified locally (cached per entry, see
 /// `classified`) and show a kind chip + detail; expanding
 /// an entry offers contextual actions (open / compose /
-/// QR / copy as Markdown …). Sensitive-looking entries are
+/// QR / copy …). Sensitive-looking entries are
 /// masked and get no actions. The capture pipeline, pins,
 /// delete/clear, retention, tombstones and password-manager
 /// opt-outs are untouched. Classification runs on the

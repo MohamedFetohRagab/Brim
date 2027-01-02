@@ -285,10 +285,7 @@ mod tests {
 
     #[test]
     fn url_actions() {
-        assert_eq!(
-            ids("https://example.com/docs"),
-            ["open", "copy", "qr"]
-        );
+        assert_eq!(ids("https://example.com/docs"), ["open", "copy", "qr"]);
     }
 
     #[test]
@@ -327,11 +324,8 @@ mod tests {
     #[test]
     fn code_path_text_actions() {
         let code = actions_for(&classify("fn main() {\n    println!(\"hi\");\n}"));
+        assert_eq!(code.len(), 1);
         assert_eq!(code[0].id, "copy");
-        match &code[1].execution {
-            ActionExecution::CopyText(t) => assert!(t.starts_with("```rust\n")),
-            other => panic!("unexpected {other:?}"),
-        }
 
         let path = actions_for(&classify(r"C:\Users\me\My File.txt"));
         let path_ids: Vec<_> = path.iter().map(|a| a.id).collect();
