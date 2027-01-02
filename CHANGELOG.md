@@ -3,6 +3,23 @@
 All notable changes to Brim. Versions were built and tested
 iteratively on a real Windows machine.
 
+## 1.1.0 — 2027-01-02
+
+- Context Engine: Smart Clipboard replaces the clipboard page,
+  classifying copies (links, maps, email, phone, coordinates,
+  addresses, code, file paths) with contextual actions and
+  local QR codes (with Save image). Selecting a link, email,
+  or phone number shows its actions centered in the collapsed
+  notch, replacing the clock until the selection is cleared;
+  ordinary text and code show nothing. Password fields and
+  excluded apps are never read.
+- Pen: shapes tool (square, rectangle, circle, triangle,
+  line, arrow); the drawing now persists across pages and
+  restarts until Clear All.
+- The red microphone indicator blinks while the mic is active.
+- Expanded notch is shorter (440x256) with the nav moved
+  down to the bottom edge.
+
 ## 1.0.2 — 2027-01-01
 
 - Fix: Start with Windows sign-in entry is rewritten to the
